@@ -14,6 +14,7 @@ import {
   validateUploadMeta
 } from '../server/supabaseServer.js'
 import { createR2UploadUrl, isR2Configured } from '../server/r2Storage.js'
+import { fetchYoutubeImportPreview, mirrorExternalImageToSupabase } from '../server/catalogImporter.js'
 
 export default async function handler(req, res) {
   const ctx = await getSessionContext(req, res)
@@ -81,6 +82,34 @@ export default async function handler(req, res) {
 
   let body
   try { body = await readJsonBody(req) } catch (e) { return safeError(res, e.status || 400, 'Requête invalide.', e) }
+
+  if (action === 'import-youtube-preview') {
+    if (!enforceRateLimit(req, res, 'studio_import', 15, 10 * 60_000, uid)) return
+    const rawUrl = String(body.url || '').trim()
+    if (!rawUrl) return sendJson(res, 400, { error: 'Collez un lien YouTube (vidéo, playlist ou chaîne).' })
+    try {
+      const preview = await fetchYoutubeImportPreview(rawUrl)
+      const folder = `creator/${uid}`
+      const mirroredPoster = preview.poster_url
+        ? await mirrorExternalImageToSupabase(db, preview.poster_url, folder)
+        : ''
+      const mirroredBackdrop = preview.backdrop_url
+        ? (preview.backdrop_url === preview.poster_url
+            ? mirroredPoster
+            : await mirrorExternalImageToSupabase(db, preview.backdrop_url, folder))
+        : mirroredPoster
+
+      return sendJson(res, 200, {
+        preview: {
+          ...preview,
+          poster_url: mirroredPoster || preview.poster_url,
+          backdrop_url: mirroredBackdrop || preview.backdrop_url
+        }
+      })
+    } catch (e) {
+      return sendJson(res, 400, { error: e?.message || 'Impossible d’analyser ce lien YouTube.' })
+    }
+  }
 
   if (action === 'channel') {
     if (!enforceRateLimit(req, res, 'studio_channel', 15, 10 * 60_000, uid)) return

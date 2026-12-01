@@ -3,12 +3,11 @@ import { AVATARS, Episode, Item, PLANS, PlanId, Profile as ProfileType, ThemeMod
 import { BrandLogo, Card, Icon, Meta, Modal, PinModal, Poster, ProfileAvatar, Row, Select } from './ui'
 import { AccountBox, AccountSummary } from './auth'
 import {
-  confirmSaspayPaymentOtp,
-  createIntentIdempotencyKey,
+  checkPaymentStatus,
+  LIGDICASH_COUNTRIES,
   processPaymentCheckout,
-  retrySaspayPayment,
-  SASPAY_COUNTRIES,
-  verifySaspayPayment
+  requestLigdicashWalletOtp,
+  verifyPaymentTransaction
 } from './billing'
 
 const norm = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
@@ -1502,19 +1501,16 @@ export function Settings() {
 }
 
 /* ============================================================================
-   ABONNEMENT — Mode simulation + Mode SasPay (Softpay, Checkout hébergé, OTP, Verify)
+   ABONNEMENT — Mode simulation + Mode LigdiCash (Redirection, Mobile Money direct, Wallet OTP)
    ============================================================================ */
-const PENDING_SASPAY_KEY = 'kora-pending-saspay'
+const PENDING_TX_KEY = 'kora-pending-ligdicash'
 
-type PendingSaspayState = {
+type PendingPaymentState = {
   planId: 'premium' | 'family'
   billing: 'month' | 'year'
   providerLabel: string
-  paymentId?: string
-  sessionId?: string
-  checkoutUrl?: string
-  idempotencyKey: string
-  postOtpConfirm?: boolean
+  txId: string
+  paymentUrl?: string
   status: 'PENDING' | 'FAILED' | 'SUCCESS'
 }
 
@@ -1524,16 +1520,13 @@ export function Subscription() {
   const [checkoutPlan, setCheckoutPlan] = useState<PlanId | null>(null)
   const [countryIso, setCountryIso] = useState('ML')
   const [networkCode, setNetworkCode] = useState('orange_ml')
-  const [flowMode, setFlowMode] = useState<'softpay' | 'hosted'>('softpay')
+  const [flowMode, setFlowMode] = useState<'redirect' | 'direct'>('redirect')
   const [payInput, setPayInput] = useState('')
-  const [preOtp, setPreOtp] = useState('')
-  const [forcePreOtp, setForcePreOtp] = useState(false)
-  const [otpHint, setOtpHint] = useState('')
-  const [postOtp, setPostOtp] = useState('')
-  const [intentKey, setIntentKey] = useState(() => createIntentIdempotencyKey('sub'))
-  const [pendingTx, setPendingTx] = useState<PendingSaspayState | null>(() => {
+  const [otpCode, setOtpCode] = useState('')
+  const [walletOtpSent, setWalletOtpSent] = useState(false)
+  const [pendingTx, setPendingTx] = useState<PendingPaymentState | null>(() => {
     try {
-      const raw = sessionStorage.getItem(PENDING_SASPAY_KEY)
+      const raw = sessionStorage.getItem(PENDING_TX_KEY)
       return raw ? JSON.parse(raw) : null
     } catch {
       return null
@@ -1545,44 +1538,50 @@ export function Subscription() {
 
   const selected = PLANS.find(p => p.id === checkoutPlan)
   const currentPlan = PLANS.find(p => p.id === st.plan) || PLANS[0]
-  const activeCountry = SASPAY_COUNTRIES.find(c => c.iso === countryIso) || SASPAY_COUNTRIES[0]
-  const activeNet = activeCountry.networks.find(n => n.code === networkCode)
-  const isCard = networkCode === 'card'
-  const needsPreOtp = !isCard && flowMode === 'softpay' && (Boolean(activeNet?.otpPreRequired) || forcePreOtp)
+  const activeCountry = LIGDICASH_COUNTRIES.find(c => c.iso === countryIso) || LIGDICASH_COUNTRIES[0]
+  const activeNet = activeCountry.networks.find(n => n.code === networkCode) || activeCountry.networks[0]
+  const isWalletNet = flowMode === 'direct' && Boolean(activeNet?.isWallet)
+  const needsPreOtp = flowMode === 'direct' && Boolean(activeNet?.otpPreRequired)
 
-  const savePendingTx = (next: PendingSaspayState | null) => {
+  const savePendingTx = (next: PendingPaymentState | null) => {
     setPendingTx(next)
     try {
-      if (next) sessionStorage.setItem(PENDING_SASPAY_KEY, JSON.stringify(next))
-      else sessionStorage.removeItem(PENDING_SASPAY_KEY)
+      if (next) sessionStorage.setItem(PENDING_TX_KEY, JSON.stringify(next))
+      else sessionStorage.removeItem(PENDING_TX_KEY)
     } catch { /* ignoré */ }
   }
 
-  // Au retour d'une redirection checkout_url (?saspay_return=1), on ne livre JAMAIS sur la seule redirection :
-  // on appelle systématiquement GET /payments/{payment_id}/verify/ côté serveur.
+  // Au retour de la page de paiement (?ligdicash_return=1&txId=...), on vérifie toujours côté serveur
+  // via GET /api/checkout?action=payment-status&txId=... (DB callback en priorité, fallback confirm).
   useEffect(() => {
-    if (!pendingTx || (!pendingTx.paymentId && !pendingTx.sessionId)) return
+    const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : ''
+    const params = new URLSearchParams(hashQuery)
+    const urlTxId = params.get('txId') || ''
+    const cancelled = params.get('ligdicash_cancel') === '1'
+    const txIdToCheck = urlTxId || pendingTx?.txId || ''
+    if (!txIdToCheck) return
+
     let active = true
     ;(async () => {
+      if (cancelled) {
+        setPayErr('Le paiement a été annulé. Vous pouvez réessayer quand vous le souhaitez.')
+      }
       setBusy(true)
-      const ver = await verifySaspayPayment({
-        paymentId: pendingTx.paymentId,
-        sessionId: pendingTx.sessionId
-      })
+      const ver = await checkPaymentStatus(txIdToCheck)
       if (!active) return
       setBusy(false)
       if (ver.ok && ver.status === 'SUCCESS' && ver.delivered) {
         applyVerifiedSubscription(
-          pendingTx.planId,
-          pendingTx.billing,
-          pendingTx.providerLabel,
-          ver.reference || pendingTx.paymentId || pendingTx.sessionId || 'KORA',
+          pendingTx?.planId || 'premium',
+          pendingTx?.billing || billing,
+          ver.operatorName || pendingTx?.providerLabel || 'Mobile Money',
+          ver.reference || txIdToCheck,
           ver.charged || undefined
         )
         savePendingTx(null)
         setCheckoutPlan(null)
       } else if (ver.status === 'FAILED') {
-        savePendingTx({ ...pendingTx, status: 'FAILED', paymentId: ver.paymentId || pendingTx.paymentId })
+        if (pendingTx) savePendingTx({ ...pendingTx, status: 'FAILED' })
       }
     })()
     return () => { active = false }
@@ -1590,14 +1589,14 @@ export function Subscription() {
 
   const onCountryChange = (iso: string) => {
     setCountryIso(iso)
-    const found = SASPAY_COUNTRIES.find(c => c.iso === iso)
-    if (found && found.networks.length && networkCode !== 'card') {
+    const found = LIGDICASH_COUNTRIES.find(c => c.iso === iso)
+    if (found && found.networks.length) {
       setNetworkCode(found.networks[0].code)
     }
-    setForcePreOtp(false)
-    setPreOtp('')
+    setOtpCode('')
+    setWalletOtpSent(false)
     setPayErr('')
-    setIntentKey(createIntentIdempotencyKey('sub'))
+    setPayInfo('')
   }
 
   const activateFreeSimulation = async (planId: PlanId) => {
@@ -1609,11 +1608,30 @@ export function Subscription() {
   const openCheckoutModal = (planId: PlanId) => {
     setPayErr('')
     setPayInfo('')
-    setPreOtp('')
-    setPostOtp('')
-    setForcePreOtp(false)
-    setIntentKey(createIntentIdempotencyKey(`sub-${planId}-${billing}`))
+    setOtpCode('')
+    setWalletOtpSent(false)
     setCheckoutPlan(planId)
+  }
+
+  const handleRequestWalletOtp = async () => {
+    if (!checkoutPlan || checkoutPlan === 'free' || !payInput.trim()) {
+      setPayErr('Saisissez d’abord votre numéro Mobile Money.')
+      return
+    }
+    setBusy(true); setPayErr(''); setPayInfo('')
+    const res = await requestLigdicashWalletOtp({
+      planId: checkoutPlan,
+      billing,
+      customerRef: payInput.trim(),
+      countryIso
+    })
+    setBusy(false)
+    if (!res.ok) {
+      setPayErr(res.error || 'Impossible d’envoyer le code de validation.')
+      return
+    }
+    setWalletOtpSent(true)
+    setPayInfo(res.message || 'Code de validation envoyé dans votre application. Saisissez-le ci-dessous.')
   }
 
   const confirmPayment = async (e: React.FormEvent) => {
@@ -1633,68 +1651,50 @@ export function Subscription() {
       return
     }
 
-    const providerLabel = flowMode === 'hosted'
-      ? 'Paiement en ligne'
-      : isCard
-        ? 'Carte bancaire'
-        : (activeNet?.label || 'Mobile Money')
+    const flow = flowMode === 'redirect' ? 'redirect' : isWalletNet ? 'wallet' : 'straight'
+    const providerLabel = flow === 'redirect' ? 'Paiement Mobile Money' : (activeNet?.label || 'Mobile Money')
 
     const res = await processPaymentCheckout({
       planId: checkoutPlan,
       billing,
-      provider: activeNet?.provider || (isCard ? 'Carte bancaire' : 'Orange Money'),
-      customerRef: payInput.trim(),
+      provider: activeNet?.provider || 'Mobile Money',
+      customerRef: flow === 'redirect' ? '' : payInput.trim(),
       countryIso,
-      networkCode,
-      otp: needsPreOtp ? preOtp.trim() : undefined,
-      flow: flowMode,
-      idempotencyKey: intentKey
+      networkCode: flow === 'redirect' ? 'redirect' : networkCode,
+      otp: (needsPreOtp || isWalletNet) ? otpCode.trim() : '',
+      flow
     }, false)
 
     setBusy(false)
 
     if (!res.ok) {
-      if (res.otpRequired) {
-        setForcePreOtp(true)
-        setOtpHint(res.otpInstructions || 'Obtenez votre code de confirmation auprès de votre opérateur avant de valider.')
-      }
-      // Si ce n'est pas une erreur réseau (502/503/429), on régénère une clé d'idempotence pour la correction des paramètres
-      if (res.code && res.code !== 'network_error' && res.code !== 'rate_limited') {
-        setIntentKey(createIntentIdempotencyKey(`sub-${checkoutPlan}-${billing}`))
-      }
       setPayErr(res.error)
       return
     }
 
-    const nextPending: PendingSaspayState = {
+    const nextPending: PendingPaymentState = {
       planId: checkoutPlan,
       billing,
       providerLabel,
-      paymentId: res.paymentId,
-      sessionId: res.sessionId,
-      checkoutUrl: res.checkoutUrl,
-      idempotencyKey: res.idempotencyKey || intentKey,
-      postOtpConfirm: Boolean(activeNet?.postOtpConfirm),
+      txId: res.txId,
+      paymentUrl: res.paymentUrl,
       status: 'PENDING'
     }
     savePendingTx(nextPending)
 
-    if (res.checkoutUrl && res.checkoutUrl.trim().length > 0) {
+    if (res.paymentUrl && res.paymentUrl.trim().length > 0) {
       setPayInfo('Redirection vers la page de paiement sécurisée…')
-      window.location.assign(res.checkoutUrl)
+      window.location.assign(res.paymentUrl)
       return
     }
 
-    setPayInfo('Demande envoyée sur votre téléphone. Validez sur votre mobile puis cliquez sur « Vérifier mon paiement ».')
+    setPayInfo('Demande envoyée sur votre téléphone. Validez la transaction puis cliquez sur « Vérifier mon paiement ».')
   }
 
   const handleVerifyNow = async () => {
-    if (!pendingTx) return
+    if (!pendingTx?.txId) return
     setBusy(true); setPayErr(''); setPayInfo('Vérification de votre paiement en cours…')
-    const ver = await verifySaspayPayment({
-      paymentId: pendingTx.paymentId,
-      sessionId: pendingTx.sessionId
-    })
+    const ver = await verifyPaymentTransaction(pendingTx.txId)
     setBusy(false)
 
     if (!ver.ok) {
@@ -1707,8 +1707,8 @@ export function Subscription() {
       applyVerifiedSubscription(
         pendingTx.planId,
         pendingTx.billing,
-        pendingTx.providerLabel,
-        ver.reference || pendingTx.paymentId || pendingTx.sessionId || 'KORA',
+        ver.operatorName || pendingTx.providerLabel,
+        ver.reference || pendingTx.txId,
         ver.charged || undefined
       )
       savePendingTx(null)
@@ -1718,61 +1718,13 @@ export function Subscription() {
     }
 
     if (ver.status === 'FAILED') {
-      savePendingTx({ ...pendingTx, status: 'FAILED', paymentId: ver.paymentId || pendingTx.paymentId })
+      savePendingTx({ ...pendingTx, status: 'FAILED' })
       setPayInfo('')
-      setPayErr('Le paiement n’a pas abouti. Vous pouvez réessayer ci-dessous sans risque de double débit.')
+      setPayErr('Le paiement n’a pas abouti ou a été annulé. Vous pouvez lancer un nouvel essai ci-dessous.')
       return
     }
 
-    setPayInfo('Paiement en attente de validation sur votre mobile. Votre abonnement sera activé dès confirmation.')
-  }
-
-  const handleConfirmPostOtp = async () => {
-    if (!pendingTx?.paymentId || !postOtp.trim()) return
-    setBusy(true); setPayErr(''); setPayInfo('Validation de votre code de confirmation…')
-    const res = await confirmSaspayPaymentOtp(pendingTx.paymentId, postOtp.trim())
-    setBusy(false)
-    if (!res.ok) {
-      setPayInfo('')
-      setPayErr(res.error || 'Code de confirmation refusé.')
-      return
-    }
-    if (res.status === 'SUCCESS' && res.delivered) {
-      applyVerifiedSubscription(
-        pendingTx.planId,
-        pendingTx.billing,
-        pendingTx.providerLabel,
-        pendingTx.paymentId,
-        undefined
-      )
-      savePendingTx(null)
-      setCheckoutPlan(null)
-      setPostOtp('')
-      return
-    }
-    setPayInfo('Code transmis. Cliquez sur « Vérifier mon paiement » pour finaliser l’activation.')
-  }
-
-  const handleRetryFailed = async () => {
-    if (!pendingTx?.paymentId) return
-    setBusy(true); setPayErr(''); setPayInfo('Relance du paiement en cours…')
-    const retryKey = createIntentIdempotencyKey(`retry-${pendingTx.paymentId.slice(0, 8)}`)
-    const res = await retrySaspayPayment({
-      paymentId: pendingTx.paymentId,
-      idempotencyKey: retryKey
-    })
-    setBusy(false)
-    if (!res.ok) {
-      setPayInfo('')
-      setPayErr(res.error || 'Impossible de relancer ce paiement.')
-      return
-    }
-    savePendingTx({ ...pendingTx, status: 'PENDING', checkoutUrl: res.checkoutUrl || pendingTx.checkoutUrl })
-    if (res.checkoutUrl) {
-      window.location.assign(res.checkoutUrl)
-      return
-    }
-    setPayInfo('Paiement relancé ! Validez sur votre téléphone puis vérifiez la confirmation.')
+    setPayInfo('Paiement en attente de validation sur votre téléphone. Votre abonnement sera activé dès confirmation.')
   }
 
   const pendingStatusLabel = pendingTx?.status === 'FAILED' ? 'Non abouti' : 'En attente'
@@ -1785,7 +1737,7 @@ export function Subscription() {
         <p className="mu">
           {billingSimulation
             ? 'Pendant notre phase de lancement, activez gratuitement votre formule Kora Premium ou Famille en un clic et profitez du catalogue sans publicité jusqu’en 4K.'
-            : 'Sans engagement. Paiement sécurisé par Orange Money, Wave, Moov Money, MTN MoMo ou carte bancaire.'}
+            : 'Sans engagement. Paiement sécurisé Mobile Money en Afrique de l’Ouest (Orange Money, Moov Africa, MTN MoMo, Airtel, LigdiCash).'}
         </p>
 
         <div className="billing-toggle" role="group" aria-label="Fréquence de facturation">
@@ -1811,7 +1763,7 @@ export function Subscription() {
             <div>
               <h2>Paiement en cours de confirmation</h2>
               <p className="mu">
-                Référence : <strong>{pendingTx.paymentId || pendingTx.sessionId}</strong> · {pendingTx.providerLabel}.
+                Référence : <strong>{pendingTx.txId}</strong> · {pendingTx.providerLabel}.
                 Votre abonnement est activé automatiquement dès confirmation du paiement.
               </p>
             </div>
@@ -1826,15 +1778,10 @@ export function Subscription() {
               <Icon n="check" s={18} />
               {busy ? 'Vérification…' : 'Vérifier mon paiement'}
             </button>
-            {pendingTx.checkoutUrl && (
-              <a className="btn" href={pendingTx.checkoutUrl}>
+            {pendingTx.paymentUrl && (
+              <a className="btn" href={pendingTx.paymentUrl}>
                 Ouvrir la page de paiement
               </a>
-            )}
-            {pendingTx.status === 'FAILED' && pendingTx.paymentId && (
-              <button type="button" className="btn" disabled={busy} onClick={handleRetryFailed}>
-                Relancer ce paiement (sans double débit)
-              </button>
             )}
             <button type="button" className="btn" disabled={busy} onClick={() => { savePendingTx(null); setPayInfo(''); setPayErr('') }}>
               Fermer ce suivi
@@ -1939,7 +1886,7 @@ export function Subscription() {
               <div className="checkout-summary">
                 <div>
                   <strong>Vérification du paiement</strong>
-                  <small className="mu">Référence : {pendingTx.paymentId || pendingTx.sessionId}</small>
+                  <small className="mu">Référence : {pendingTx.txId}</small>
                 </div>
                 <span className={pendingTx.status === 'FAILED' ? 'pill-accent' : 'pill-spec'}>
                   {pendingStatusLabel}
@@ -1949,37 +1896,15 @@ export function Subscription() {
               {payInfo && <p className="status-box" role="status">{payInfo}</p>}
               {payErr && <p className="err-msg" role="alert">{payErr}</p>}
 
-              {pendingTx.postOtpConfirm && pendingTx.paymentId && (
-                <label>Code de confirmation reçu par SMS
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <input
-                      className="field"
-                      inputMode="numeric"
-                      placeholder="Ex. 482913"
-                      value={postOtp}
-                      onChange={e => setPostOtp(e.target.value)}
-                    />
-                    <button type="button" className="btn p" disabled={busy || !postOtp.trim()} onClick={handleConfirmPostOtp}>
-                      Confirmer le code
-                    </button>
-                  </div>
-                </label>
-              )}
-
               <div className="btns">
                 <button type="button" className="btn p" disabled={busy} onClick={handleVerifyNow}>
                   <Icon n="check" s={18} />
                   {busy ? 'Vérification…' : 'Vérifier mon paiement'}
                 </button>
-                {pendingTx.checkoutUrl && (
-                  <a className="btn" href={pendingTx.checkoutUrl}>
+                {pendingTx.paymentUrl && (
+                  <a className="btn" href={pendingTx.paymentUrl}>
                     Ouvrir la page de paiement
                   </a>
-                )}
-                {pendingTx.status === 'FAILED' && pendingTx.paymentId && (
-                  <button type="button" className="btn" disabled={busy} onClick={handleRetryFailed}>
-                    Relancer le paiement
-                  </button>
                 )}
                 <button type="button" className="btn" disabled={busy} onClick={() => { savePendingTx(null); setPayInfo(''); setPayErr('') }}>
                   Nouveau moyen de paiement
@@ -2002,79 +1927,94 @@ export function Subscription() {
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={flowMode === 'softpay'}
-                  className={'chip' + (flowMode === 'softpay' ? ' on' : '')}
-                  onClick={() => { setFlowMode('softpay'); setPayErr('') }}
+                  aria-checked={flowMode === 'redirect'}
+                  className={'chip' + (flowMode === 'redirect' ? ' on' : '')}
+                  onClick={() => { setFlowMode('redirect'); setPayErr(''); setPayInfo('') }}
                 >
-                  Mobile Money / Carte direct
+                  Page de paiement sécurisée
                 </button>
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={flowMode === 'hosted'}
-                  className={'chip' + (flowMode === 'hosted' ? ' on' : '')}
-                  onClick={() => { setFlowMode('hosted'); setPayErr('') }}
+                  aria-checked={flowMode === 'direct'}
+                  className={'chip' + (flowMode === 'direct' ? ' on' : '')}
+                  onClick={() => { setFlowMode('direct'); setPayErr(''); setPayInfo('') }}
                 >
-                  Page de paiement sécurisée
+                  Mobile Money direct
                 </button>
               </div>
 
-              <div className="inline">
-                <label>Pays
-                  <Select value={countryIso} onChange={e => onCountryChange(e.target.value)}>
-                    {SASPAY_COUNTRIES.map(c => (
-                      <option key={c.iso} value={c.iso}>{c.name} ({c.dialCode})</option>
-                    ))}
-                  </Select>
-                </label>
+              {flowMode === 'redirect' ? (
+                <p className="status-box">
+                  Vous allez être redirigé vers la page de paiement sécurisée où tous les opérateurs Mobile Money disponibles dans votre pays sont proposés.
+                </p>
+              ) : (
+                <>
+                  <div className="inline">
+                    <label>Pays
+                      <Select value={countryIso} onChange={e => onCountryChange(e.target.value)}>
+                        {LIGDICASH_COUNTRIES.map(c => (
+                          <option key={c.iso} value={c.iso}>{c.name} ({c.dialCode})</option>
+                        ))}
+                      </Select>
+                    </label>
 
-                {flowMode === 'softpay' && (
-                  <label>Réseau Mobile Money ou Carte
-                    <Select
-                      value={networkCode}
-                      onChange={e => {
-                        setNetworkCode(e.target.value)
-                        setForcePreOtp(false)
-                        setPreOtp('')
-                        setPayErr('')
-                        setIntentKey(createIntentIdempotencyKey(`sub-${selected.id}-${billing}`))
-                      }}
-                    >
-                      {activeCountry.networks.map(n => (
-                        <option key={n.code} value={n.code}>{n.label}</option>
-                      ))}
-                      <option value="card">Carte bancaire Visa / Mastercard</option>
-                    </Select>
+                    <label>Opérateur Mobile Money
+                      <Select
+                        value={networkCode}
+                        onChange={e => {
+                          setNetworkCode(e.target.value)
+                          setOtpCode('')
+                          setWalletOtpSent(false)
+                          setPayErr('')
+                          setPayInfo('')
+                        }}
+                      >
+                        {activeCountry.networks.map(n => (
+                          <option key={n.code} value={n.code}>{n.label}</option>
+                        ))}
+                      </Select>
+                    </label>
+                  </div>
+
+                  <label>Numéro Mobile Money ({activeCountry.name})
+                    <input
+                      className="field"
+                      required
+                      inputMode="tel"
+                      placeholder={`${activeCountry.dialCode} 76 00 00 00`}
+                      value={payInput}
+                      onChange={e => setPayInput(e.target.value)}
+                    />
                   </label>
-                )}
-              </div>
 
-              {flowMode === 'softpay' && !isCard && (
-                <label>Numéro Mobile Money ({activeCountry.name})
-                  <input
-                    className="field"
-                    required
-                    inputMode="tel"
-                    placeholder={`${activeCountry.dialCode} 76 00 00 00`}
-                    value={payInput}
-                    onChange={e => setPayInput(e.target.value)}
-                  />
-                </label>
-              )}
+                  {activeNet?.hint && !needsPreOtp && (
+                    <p className="mu small-note">{activeNet.hint}</p>
+                  )}
 
-              {needsPreOtp && (
-                <label>
-                  Code de validation ({activeNet?.label || networkCode})
-                  <small className="mu">{otpHint || activeNet?.otpInstructions}</small>
-                  <input
-                    className="field"
-                    required
-                    inputMode="numeric"
-                    placeholder="Code de confirmation"
-                    value={preOtp}
-                    onChange={e => setPreOtp(e.target.value)}
-                  />
-                </label>
+                  {isWalletNet && (
+                    <div className="btns flush">
+                      <button type="button" className="btn" disabled={busy || !payInput.trim()} onClick={handleRequestWalletOtp}>
+                        {walletOtpSent ? 'Renvoyer le code OTP' : 'Recevoir mon code OTP'}
+                      </button>
+                    </div>
+                  )}
+
+                  {(needsPreOtp || isWalletNet) && (
+                    <label>
+                      Code de validation ({activeNet?.label})
+                      {activeNet?.otpInstructions && <small className="mu">{activeNet.otpInstructions}</small>}
+                      <input
+                        className="field"
+                        required
+                        inputMode="numeric"
+                        placeholder="Ex. 123456"
+                        value={otpCode}
+                        onChange={e => setOtpCode(e.target.value)}
+                      />
+                    </label>
+                  )}
+                </>
               )}
 
               {payInfo && <p className="status-box" role="status">{payInfo}</p>}
@@ -2083,7 +2023,7 @@ export function Subscription() {
               <p className="mu small-note">
                 {billingSimulation
                   ? 'Mode découverte actif : aucun débit ne sera effectué.'
-                  : 'Paiement sécurisé. Votre abonnement est activé automatiquement dès confirmation par votre opérateur ou votre banque.'}
+                  : 'Paiement sécurisé. Votre abonnement est activé automatiquement dès confirmation par votre opérateur.'}
               </p>
 
               <div className="btns">

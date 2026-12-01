@@ -110,6 +110,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
   const [buffering, setBuffering] = useState(false)
   const [videoReady, setVideoReady] = useState(false)
   const [src, setSrc] = useState('')
+  const [videoCrossOrigin, setVideoCrossOrigin] = useState<'anonymous' | undefined>('anonymous')
   const [tracks, setTracks] = useState<SubtitleTrack[]>([])
   const [activeTrackId, setActiveTrackId] = useState<number | 'off'>('off')
   const [syncOffsetMs, setSyncOffsetMs] = useState(0)
@@ -275,6 +276,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
       })
       if (off) return
       if (res.ok && res.data?.url) {
+        setVideoCrossOrigin('anonymous')
         setSrc(res.data.url)
         if (res.data.ads === false) {
           setAd(0)
@@ -349,9 +351,10 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
       })
       return () => { hls.destroy(); hlsRef.current = null }
     } else {
+      if (!videoCrossOrigin) v.removeAttribute('crossorigin')
       v.src = src
     }
-  }, [src])
+  }, [src, videoCrossOrigin])
 
   // Synchronisation haute précision sous-titres ↔ voix (requestVideoFrameCallback = calé à l'image près)
   useEffect(() => {
@@ -671,9 +674,16 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
         {src && (
           <video
             ref={vref}
-            crossOrigin="anonymous"
+            crossOrigin={videoCrossOrigin}
             playsInline
             preload="auto"
+            onError={() => {
+              if (videoCrossOrigin === 'anonymous') {
+                setVideoCrossOrigin(undefined)
+              } else {
+                setStreamErr({ code: 500, msg: 'Ce flux vidéo est momentanément indisponible.' })
+              }
+            }}
             onLoadedMetadata={e => {
               const d = e.currentTarget.duration
               setDur(d)

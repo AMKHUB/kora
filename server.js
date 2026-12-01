@@ -82,7 +82,7 @@ app.all('/api/studio', (req, res) => studioHandler(req, res))
 app.all('/api/admin', (req, res) => adminHandler(req, res))
 app.all('/api/ads', (req, res) => adsHandler(req, res))
 app.all('/api/checkout', (req, res) => checkoutHandler(req, res))
-app.post('/api/webhooks/saspay', (req, res) => checkoutHandler(req, res))
+app.post('/api/webhooks/ligdicash', (req, res) => checkoutHandler(req, res))
 app.use('/api', (_req, res) => res.status(404).json({ error: 'not_found' }))
 
 if (prod) {

@@ -6,213 +6,237 @@ import {
   getQuery,
   getSessionContext,
   readJsonBody,
-  readRawBody,
   safeError,
   sendJson
 } from '../server/supabaseServer.js'
-import {
-  cancelCheckoutSession,
-  confirmPaymentOtp,
-  createCheckoutSession,
-  createWalletTransfer,
-  ensureSaspayConfig,
-  formatSaspayAmount,
-  getCheckoutSessionStatus,
-  getMyRates,
-  getSaspayConfig,
-  initializePayout,
-  initiateSoftpay,
-  listCountries,
-  listNetworks,
-  listWalletTransfers,
-  normalizeIdempotencyKey,
-  resolveSaspayNetwork,
-  retryPayment,
-  SASPAY_BFF_GATE,
-  SASPAY_CATALOG,
-  SASPAY_WEBHOOK_EVENTS,
-  splitCustomerName,
-  verifyPayment,
-  verifyPayout,
-  verifySaspayWebhook
-} from '../server/saspay.js'
-
-// Désactive le bodyParser automatique de Vercel pour préserver les octets bruts du corps sur les webhooks SasPay
-export const config = {
-  api: {
-    bodyParser: false
-  }
-}
+import ligdicashService, {
+  formatLigdicashAmount,
+  formatLigdicashPhone,
+  generateTransactionId,
+  LIGDICASH_BFF_GATE,
+  LIGDICASH_CATALOG,
+  mapLigdicashStatusToUi,
+  normalizeLigdicashStatus,
+  splitCustomerName
+} from '../server/ligdicash.js'
 
 const PLAN_PRICES_XOF = {
   premium: { month: 2500, year: 25000, label: 'Premium' },
   family: { month: 4500, year: 45000, label: 'Famille & Cinéma' }
 }
 
+function getCallbackUrl(req) {
+  const cfg = ligdicashService.getConfig()
+  const base = (cfg.appUrl || getOrigin(req) || 'https://kora-five-xi.vercel.app').replace(/\/$/, '')
+  return `${base}/api/webhooks/ligdicash`
+}
+
+function getPublicOrigin(req) {
+  const cfg = ligdicashService.getConfig()
+  return (cfg.appUrl || getOrigin(req) || 'https://kora-five-xi.vercel.app').replace(/\/$/, '')
+}
+
+async function resolveAndConfirmPayment(sbClient, txId, expectedAccountId = null, isAdmin = false) {
+  const { data: rec, error: findErr } = await sbClient.rpc('ligdicash_find_transaction_by_tx_id', {
+    p_gate_secret: LIGDICASH_BFF_GATE,
+    p_tx_id: txId
+  })
+  if (findErr || !rec || !rec.found || rec.kind !== 'payment') {
+    return { found: false, status: 'pending', uiStatus: 'PENDING', delivered: false }
+  }
+  if (expectedAccountId && !isAdmin && rec.account_id !== expectedAccountId) {
+    return { forbidden: true }
+  }
+
+  // Source de vérité DB en priorité : déjà complété via callback
+  if (rec.already_completed) {
+    return {
+      found: true,
+      txId: rec.tx_id,
+      status: 'completed',
+      uiStatus: 'SUCCESS',
+      delivered: true,
+      amount: rec.amount_xof ? String(rec.amount_xof) : null,
+      currency: rec.currency || 'XOF',
+      operatorName: rec.operator_name || null
+    }
+  }
+
+  const storedToken = String(rec.token || '').trim()
+  if (!storedToken) {
+    return {
+      found: true,
+      txId: rec.tx_id,
+      status: normalizeLigdicashStatus(rec.status),
+      uiStatus: mapLigdicashStatusToUi(rec.status),
+      delivered: false,
+      currency: rec.currency || 'XOF'
+    }
+  }
+
+  // Fallback polling via le token stocké à la création (JAMAIS un token fourni par le client)
+  const confirm = await ligdicashService.confirmInvoice(storedToken)
+  if (!confirm.ok) {
+    return {
+      found: true,
+      txId: rec.tx_id,
+      status: 'pending',
+      uiStatus: 'PENDING',
+      delivered: false,
+      error: confirm.error
+    }
+  }
+
+  const data = confirm.data || {}
+  const { data: applied } = await sbClient.rpc('ligdicash_apply_confirmed_payment', {
+    p_gate_secret: LIGDICASH_BFF_GATE,
+    p_tx_id: txId,
+    p_response_code: String(data.response_code || ''),
+    p_status: confirm.txStatus,
+    p_amount: data.montant ? String(data.montant) : (data.amount ? String(data.amount) : null),
+    p_operator_name: data.operator_name ? String(data.operator_name) : null,
+    p_external_reference: data.external_id ? String(data.external_id) : null,
+    p_confirm_response: confirm.raw || {}
+  })
+
+  const finalStatus = applied?.status || confirm.txStatus
+  return {
+    found: true,
+    txId: rec.tx_id,
+    status: finalStatus,
+    uiStatus: mapLigdicashStatusToUi(finalStatus),
+    delivered: Boolean(applied?.delivered),
+    amount: data.montant ? String(data.montant) : (rec.amount_xof ? String(rec.amount_xof) : null),
+    currency: rec.currency || 'XOF',
+    operatorName: data.operator_name || rec.operator_name || null
+  }
+}
+
 export default async function handler(req, res) {
-  await ensureSaspayConfig()
+  await ligdicashService.ensureConfig()
   const q = getQuery(req)
   const action = q.get('action') || ''
-  const hasWebhookSig = Boolean(req.headers?.['x-webhook-signature'] || req.headers?.['x-webhook-timestamp'])
+  const isCallbackRoute = action === 'callback' || action === 'webhook' || (req.url || '').includes('/webhooks/ligdicash')
 
   /* ==========================================================================
-     1. WEBHOOK SASPAY (Corps brut + X-Webhook-Signature + X-Webhook-Timestamp)
+     1. CALLBACK LIGDICASH (POST — stockage brut + re-vérification via token stocké)
+     Toujours répondre 200 { ok: true } pour éviter les doublons de retry LigdiCash.
      ========================================================================== */
-  if (action === 'webhook' || hasWebhookSig) {
+  if (isCallbackRoute) {
     if (req.method !== 'POST') {
       res.setHeader('Allow', 'POST')
       return sendJson(res, 405, { error: 'Méthode non autorisée.' })
     }
 
-    let rawBody = ''
+    let payload = {}
     try {
-      rawBody = await readRawBody(req)
-    } catch (e) {
-      return safeError(res, e.status || 400, 'Impossible de lire le corps brut du webhook.', e)
-    }
-
-    const sigHeader = req.headers?.['x-webhook-signature']
-    const tsHeader = req.headers?.['x-webhook-timestamp']
-    const ver = verifySaspayWebhook({
-      rawBody,
-      signatureHeader: sigHeader,
-      timestampHeader: tsHeader
-    })
-
-    if (!ver.valid) {
-      return sendJson(res, 403, { error: ver.reason || 'Signature webhook SasPay invalide.' })
-    }
-
-    let payload
-    try {
-      payload = JSON.parse(rawBody)
+      payload = await readJsonBody(req)
     } catch {
-      return sendJson(res, 400, { error: 'Corps JSON du webhook invalide.' })
+      payload = {}
     }
 
-    const eventType = String(req.headers?.['x-webhook-event'] || payload?.event || '').trim()
-    if (!SASPAY_WEBHOOK_EVENTS.has(eventType)) {
-      return sendJson(res, 400, { error: `Événement webhook inconnu : ${eventType}` })
-    }
-
-    if (eventType === 'webhook.test') {
-      return sendJson(res, 200, { received: true, event: 'webhook.test' })
-    }
-
-    const data = payload?.data && typeof payload.data === 'object' ? payload.data : {}
-    const txId = String(data.id || '').trim()
-    const eventKey = `${eventType}:${txId || 'noid'}:${String(data.status || '')}`
-    const anon = createAnonClient()
-
-    if (eventType.startsWith('transaction.') && txId && anon) {
-      // Conformément à la règle SasPay : on ne livre que lorsque GET /payments/{payment_id}/verify/ renvoie SUCCESS
-      let verifiedStatus = String(data.status || '').toUpperCase()
-      let chargedAmount = data.charged ? String(data.charged) : null
-      let netAmount = data.net_amount ? String(data.net_amount) : null
-      let feeAmount = data.fee ? String(data.fee) : null
-      let feeChargeMode = data.fee_charge_mode ? String(data.fee_charge_mode) : null
-      let currency = data.currency ? String(data.currency) : 'XOF'
-      let externalRef = data.reference ? String(data.reference) : null
-
-      if (eventType === 'transaction.success' && getSaspayConfig().configured) {
-        const check = await verifyPayment(txId)
-        if (check.ok && check.data) {
-          verifiedStatus = String(check.data.status || '').toUpperCase()
-          chargedAmount = check.data.debited_amount ? String(check.data.debited_amount) : chargedAmount
-          netAmount = check.data.net_amount ? String(check.data.net_amount) : netAmount
-          feeAmount = check.data.client_fee ? String(check.data.client_fee) : feeAmount
-          feeChargeMode = check.data.fee_charge_mode ? String(check.data.fee_charge_mode) : feeChargeMode
-          currency = check.data.currency ? String(check.data.currency) : currency
-          externalRef = check.data.external_reference || check.data.reference || externalRef
-        }
-      } else if (eventType === 'transaction.failed') {
-        verifiedStatus = 'FAILED'
-      } else if (eventType === 'transaction.cancelled') {
-        verifiedStatus = 'CANCELLED'
+    try {
+      const anon = createAnonClient()
+      if (anon) {
+        await ligdicashService.handleCallback(payload, {
+          storeRaw: async (txId, rawPayload) => {
+            await anon.rpc('ligdicash_store_callback_raw', {
+              p_gate_secret: LIGDICASH_BFF_GATE,
+              p_tx_id: txId || null,
+              p_raw_payload: rawPayload || {}
+            })
+          },
+          findByTxId: async (txId) => {
+            const { data } = await anon.rpc('ligdicash_find_transaction_by_tx_id', {
+              p_gate_secret: LIGDICASH_BFF_GATE,
+              p_tx_id: txId
+            })
+            return data || { found: false }
+          },
+          onPaymentConfirmed: async (txId, confirm) => {
+            const d = confirm.data || {}
+            await anon.rpc('ligdicash_apply_confirmed_payment', {
+              p_gate_secret: LIGDICASH_BFF_GATE,
+              p_tx_id: txId,
+              p_response_code: String(d.response_code || ''),
+              p_status: confirm.txStatus,
+              p_amount: d.montant ? String(d.montant) : (d.amount ? String(d.amount) : null),
+              p_operator_name: d.operator_name ? String(d.operator_name) : null,
+              p_external_reference: d.external_id ? String(d.external_id) : null,
+              p_confirm_response: confirm.raw || {}
+            })
+          },
+          onPayoutConfirmed: async (txId, confirm) => {
+            const d = confirm.data || {}
+            await anon.rpc('ligdicash_apply_confirmed_payout', {
+              p_gate_secret: LIGDICASH_BFF_GATE,
+              p_tx_id: txId,
+              p_response_code: String(d.response_code || ''),
+              p_status: confirm.txStatus,
+              p_operator_name: d.operator_name ? String(d.operator_name) : null,
+              p_confirm_response: confirm.raw || {}
+            })
+          }
+        })
       }
-
-      await anon.rpc('saspay_apply_verified_transaction', {
-        p_gate_secret: SASPAY_BFF_GATE,
-        p_payment_id: txId,
-        p_saspay_status: verifiedStatus,
-        p_charged_amount: chargedAmount,
-        p_net_amount: netAmount,
-        p_fee_amount: feeAmount,
-        p_fee_charge_mode: feeChargeMode,
-        p_currency: currency,
-        p_external_reference: externalRef,
-        p_event_key: eventKey,
-        p_raw_payload: payload
-      })
+    } catch (e) {
+      console.error('[LigdiCash callback error]', e?.message || e)
     }
 
-    // Les événements settlement.* et wallet_transfer.* sont accusés en 200 OK de façon idempotente
-    // sans dépendre d'une forme figée de data sur settlement.* (conformément à la documentation SasPay).
-    return sendJson(res, 200, { received: true, event: eventType })
+    return sendJson(res, 200, { ok: true })
   }
 
   /* ==========================================================================
-     2. REQUÊTES GET (Catalogue pays/réseaux, tarifs my-rates, vérification)
+     2. REQUÊTES GET (Configuration, statut de paiement par txId, liste retraits)
      ========================================================================== */
   if (req.method === 'GET') {
     if (action === 'config') {
-      const cfg = getSaspayConfig()
+      const cfg = ligdicashService.getConfig()
       return sendJson(res, 200, {
         configured: cfg.configured,
-        webhookConfigured: cfg.webhookConfigured,
         mode: cfg.mode,
-        baseUrl: cfg.baseUrl,
-        catalog: SASPAY_CATALOG
+        catalog: LIGDICASH_CATALOG
       })
-    }
-
-    if (action === 'countries') {
-      if (!enforceRateLimit(req, res, 'saspay_countries', 30, 60_000)) return
-      const r = await listCountries()
-      return sendJson(res, r.ok ? 200 : r.status, r.ok ? { countries: r.data } : { error: r.error, code: r.errorCode })
     }
 
     const ctx = await getSessionContext(req, res)
     if (!ctx.user || !ctx.sb) return sendJson(res, 401, { error: 'Connexion requise.' })
 
-    if (action === 'my-rates') {
-      if (!enforceRateLimit(req, res, 'saspay_rates', 20, 60_000, ctx.user.id)) return
-      const r = await getMyRates()
-      return sendJson(res, r.ok ? 200 : r.status, r.ok ? { rates: r.data } : { error: r.error, code: r.errorCode })
-    }
+    if (action === 'payment-status') {
+      const txId = String(q.get('txId') || '').trim()
+      if (!txId) return sendJson(res, 400, { error: 'Identifiant de transaction requis.' })
+      if (!enforceRateLimit(req, res, 'ligdicash_status', 40, 60_000, ctx.user.id)) return
 
-    if (action === 'networks') {
-      if (!enforceRateLimit(req, res, 'saspay_networks', 20, 60_000, ctx.user.id)) return
-      const r = await listNetworks({ page: q.get('page') || 1, pageSize: q.get('page_size') || 100 })
-      return sendJson(res, r.ok ? 200 : r.status, r.ok ? r.data : { error: r.error, code: r.errorCode })
+      const result = await resolveAndConfirmPayment(ctx.sb, txId, ctx.user.id, ctx.role === 'admin')
+      if (result.forbidden) return sendJson(res, 403, { error: 'Accès non autorisé.' })
+      if (!result.found) return sendJson(res, 404, { error: 'Transaction introuvable.' })
+
+      return sendJson(res, 200, {
+        txId: result.txId,
+        status: result.uiStatus,
+        ligdicashStatus: result.status,
+        delivered: result.delivered,
+        charged: result.amount || null,
+        currency: result.currency || 'XOF',
+        operatorName: result.operatorName || null
+      })
     }
 
     if (action === 'payouts') {
       const { data, error } = await ctx.sb
-        .from('saspay_payouts')
-        .select('*')
+        .from('ligdicash_payouts')
+        .select('id,tx_id,payout_mode,top_up_wallet,amount,currency,country,recipient_phone,operator_name,description,status,created_at,updated_at')
         .order('created_at', { ascending: false })
         .limit(30)
       if (error) return safeError(res, 400, 'Impossible de charger les retraits.', error)
       return sendJson(res, 200, { payouts: data || [] })
     }
 
-    if (action === 'wallet-transfers') {
-      if (ctx.role !== 'admin') return sendJson(res, 403, { error: 'Réservé aux administrateurs.' })
-      const r = await listWalletTransfers({
-        page: q.get('page') || 1,
-        status: q.get('status') || undefined,
-        fromCountry: q.get('from_country') || undefined,
-        toCountry: q.get('to_country') || undefined
-      })
-      return sendJson(res, r.ok ? 200 : r.status, r.ok ? r.data : { error: r.error, code: r.errorCode })
-    }
-
     return sendJson(res, 400, { error: 'Action GET inconnue.' })
   }
 
   /* ==========================================================================
-     3. REQUÊTES POST AUTHENTIFIÉES (Softpay, Checkout Session, Verify, OTP, Retry, Payouts)
+     3. REQUÊTES POST AUTHENTIFIÉES
      ========================================================================== */
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'GET, POST')
@@ -227,281 +251,188 @@ export default async function handler(req, res) {
   let body
   try { body = await readJsonBody(req) } catch (e) { return safeError(res, e.status || 400, 'Requête invalide.', e) }
 
-  // 3A. Vérification officielle GET /payments/{payment_id}/verify/ (seul SUCCESS livre l'abonnement)
+  // 3A. Vérification d'un paiement par txId (lit DB d'abord, puis fallback confirmInvoice via token stocké)
   if (action === 'verify') {
-    let paymentId = String(body.paymentId || '').trim()
-    const sessionId = String(body.sessionId || '').trim()
+    const txId = String(body.txId || '').trim()
+    if (!txId) return sendJson(res, 400, { error: 'Identifiant de transaction requis.' })
 
-    if (!paymentId && sessionId) {
-      const sessRes = await getCheckoutSessionStatus(sessionId)
-      if (!sessRes.ok) {
-        return sendJson(res, sessRes.status, { error: sessRes.error, code: sessRes.errorCode })
-      }
-      const sessData = sessRes.data || {}
-      if (sessData.transaction_id) {
-        paymentId = String(sessData.transaction_id)
-      } else {
-        return sendJson(res, 200, {
-          status: sessData.status === 'PAID' ? 'PENDING' : (sessData.status || 'PENDING'),
-          delivered: false,
-          message: 'Session en attente de paiement sur la page hébergée SasPay.'
-        })
-      }
-    }
-
-    if (!paymentId) {
-      return sendJson(res, 400, { error: 'Identifiant de paiement SasPay requis pour la vérification.' })
-    }
-
-    const verRes = await verifyPayment(paymentId)
-    if (!verRes.ok) {
-      return sendJson(res, verRes.status, { error: verRes.error, code: verRes.errorCode })
-    }
-
-    const tx = verRes.data || {}
-    const status = String(tx.status || 'PENDING').toUpperCase()
-    const charged = tx.debited_amount ? String(tx.debited_amount) : (tx.requested_amount ? String(tx.requested_amount) : null)
-    const netAmount = tx.net_amount ? String(tx.net_amount) : null
-    const feeAmount = tx.client_fee ? String(tx.client_fee) : null
-    const feeMode = tx.fee_charge_mode ? String(tx.fee_charge_mode) : null
-
-    const { data: applied, error: rpcErr } = await ctx.sb.rpc('saspay_apply_verified_transaction', {
-      p_gate_secret: SASPAY_BFF_GATE,
-      p_payment_id: paymentId,
-      p_saspay_status: status,
-      p_charged_amount: charged,
-      p_net_amount: netAmount,
-      p_fee_amount: feeAmount,
-      p_fee_charge_mode: feeMode,
-      p_currency: tx.currency || 'XOF',
-      p_external_reference: tx.external_reference || tx.reference || null,
-      p_event_key: null,
-      p_raw_payload: null,
-      p_session_id: sessionId || null
-    })
-
-    if (rpcErr) {
-      return safeError(res, 500, 'Erreur lors de la mise à jour de l’abonnement après vérification.', rpcErr)
-    }
+    const result = await resolveAndConfirmPayment(ctx.sb, txId, ctx.user.id, ctx.role === 'admin')
+    if (result.forbidden) return sendJson(res, 403, { error: 'Accès non autorisé.' })
+    if (!result.found) return sendJson(res, 404, { error: 'Transaction introuvable.' })
 
     return sendJson(res, 200, {
-      paymentId,
-      reference: tx.reference || paymentId,
-      status,
-      delivered: status === 'SUCCESS' && Boolean(applied?.delivered),
-      charged,
-      net_amount: netAmount,
-      currency: tx.currency || 'XOF',
-      fee_charge_mode: feeMode,
-      canRetry: status === 'FAILED'
+      txId: result.txId,
+      reference: result.txId,
+      status: result.uiStatus,
+      ligdicashStatus: result.status,
+      delivered: result.delivered,
+      charged: result.amount || null,
+      currency: result.currency || 'XOF',
+      operatorName: result.operatorName || null
     })
   }
 
-  // 3B. Confirmation OTP post-push : POST /payments/{payment_id}/confirm-otp/ puis GET /payments/{payment_id}/verify/
-  if (action === 'confirm-otp') {
-    const paymentId = String(body.paymentId || '').trim()
-    const otp = String(body.otp || '').trim()
-    const otpRes = await confirmPaymentOtp(paymentId, otp)
+  // 3B. Demande d'OTP pour le Portefeuille LigdiCash (Step 1 : GET /pay/v02/debitotp/{phone}/{amount})
+  if (action === 'wallet-otp') {
+    const { planId, billing, customerRef, countryIso } = body || {}
+    const amountXof = PLAN_PRICES_XOF[planId]?.[billing]
+    if (!amountXof) return sendJson(res, 400, { error: 'Formule ou périodicité invalide.' })
+
+    const otpRes = await ligdicashService.requestWalletOtp({
+      phone: customerRef,
+      amount: amountXof,
+      countryIso: countryIso || 'ML'
+    })
     if (!otpRes.ok) {
-      return sendJson(res, otpRes.status, { error: otpRes.error, code: otpRes.errorCode })
+      return sendJson(res, otpRes.status || 400, { error: otpRes.error, code: otpRes.errorCode })
     }
-
-    // Même après confirm-otp, on vérifie systématiquement avec GET /payments/{payment_id}/verify/ avant de livrer
-    const verRes = await verifyPayment(paymentId)
-    const tx = verRes.ok ? (verRes.data || {}) : (otpRes.data || {})
-    const status = String(tx.status || 'PENDING').toUpperCase()
-
-    let delivered = false
-    if (status === 'SUCCESS') {
-      const { data: applied } = await ctx.sb.rpc('saspay_apply_verified_transaction', {
-        p_gate_secret: SASPAY_BFF_GATE,
-        p_payment_id: paymentId,
-        p_saspay_status: 'SUCCESS',
-        p_charged_amount: tx.debited_amount ? String(tx.debited_amount) : null,
-        p_net_amount: tx.net_amount ? String(tx.net_amount) : null,
-        p_fee_amount: tx.client_fee ? String(tx.client_fee) : null,
-        p_fee_charge_mode: tx.fee_charge_mode ? String(tx.fee_charge_mode) : null,
-        p_currency: tx.currency || 'XOF',
-        p_external_reference: tx.external_reference || tx.reference || null,
-        p_event_key: null,
-        p_raw_payload: null
-      })
-      delivered = Boolean(applied?.delivered)
-    }
-
     return sendJson(res, 200, {
-      paymentId,
-      status,
-      delivered
+      ok: true,
+      message: otpRes.data?.message || 'Code de validation envoyé dans votre application LigdiCash.'
     })
   }
 
-  // 3C. Relance d'un paiement échoué : POST /payments/{payment_id}/retry/ (avec Idempotency-Key)
-  if (action === 'retry') {
-    const paymentId = String(body.paymentId || '').trim()
-    const idempotencyKey = normalizeIdempotencyKey(body.idempotencyKey, `retry-${paymentId}`)
-    const retryRes = await retryPayment(paymentId, {
-      idempotencyKey,
-      methods: Array.isArray(body.methods) ? body.methods : undefined,
-      customer: body.customer,
-      preferredGateway: body.preferredGateway
-    })
-    if (!retryRes.ok) {
-      return sendJson(res, retryRes.status, { error: retryRes.error, code: retryRes.errorCode })
-    }
-    const checkoutUrl = String(retryRes.data?.checkout_url || '').trim()
-    return sendJson(res, 200, {
-      paymentId: retryRes.data?.id || paymentId,
-      status: 'PENDING',
-      checkoutUrl,
-      requiresRedirect: Boolean(checkoutUrl),
-      idempotencyKey
-    })
-  }
-
-  // 3D. Annulation d'une session de checkout hébergée : POST /checkout-sessions/{id}/cancel/
-  if (action === 'cancel-session') {
-    const sessionId = String(body.sessionId || '').trim()
-    const cancelRes = await cancelCheckoutSession(sessionId)
-    if (!cancelRes.ok) {
-      return sendJson(res, cancelRes.status, { error: cancelRes.error, code: cancelRes.errorCode })
-    }
-    return sendJson(res, 200, { ok: true, sessionId })
-  }
-
-  // 3E. Initialisation d'un retrait (Payout) : POST /payouts/initialize/ (avec Idempotency-Key + IP whitelistée)
+  // 3C. Initialisation d'un retrait créateur (Payout : Mobile Money direct OU Wallet LigdiCash)
   if (action === 'payout-init') {
-    const idempotencyKey = normalizeIdempotencyKey(body.idempotencyKey, `payout-${ctx.user.id.slice(0, 8)}`)
     const country = String(body.country || 'ML').trim().toUpperCase()
-    const currency = String(body.currency || SASPAY_CATALOG[country]?.currency || 'XOF').trim().toUpperCase()
-    const method = String(body.method || 'orange_ml').trim().toLowerCase()
-    const recipientMsisdn = String(body.msisdn || body.recipientMsisdn || '').trim()
-    let amountDecimal
+    const currency = String(body.currency || LIGDICASH_CATALOG[country]?.currency || 'XOF').trim().toUpperCase()
+    const payoutMode = body.payoutMode === 'wallet' ? 'wallet' : 'direct'
+    const topUpWallet = payoutMode === 'wallet' ? (body.topUpWallet === 0 ? 0 : 1) : null
+    const cleanPhone = formatLigdicashPhone(body.msisdn || body.phone, country)
+
+    let amountInt
     try {
-      amountDecimal = formatSaspayAmount(body.amount)
+      amountInt = formatLigdicashAmount(body.amount)
     } catch (e) {
       return sendJson(res, 400, { error: e.message || 'Montant de retrait invalide.' })
     }
-
-    if (!recipientMsisdn) {
-      return sendJson(res, 400, { error: 'Le numéro mobile money du bénéficiaire (msisdn) est obligatoire.' })
+    if (!cleanPhone) {
+      return sendJson(res, 400, { error: 'Saisissez le numéro Mobile Money du bénéficiaire.' })
     }
 
-    const names = splitCustomerName(ctx.user.user_metadata?.full_name || ctx.user.user_metadata?.name, ctx.user.email)
     const description = String(body.description || 'Reversement revenus créateur Kora Studio').trim().slice(0, 180)
+    const txId = generateTransactionId('KORAW')
+    const callbackUrl = getCallbackUrl(req)
 
-    const pRes = await initializePayout({
-      idempotencyKey,
-      amount: amountDecimal,
-      currency,
-      country,
-      customer: {
-        email: ctx.user.email || 'createur@kora.cinema',
-        first_name: names.first_name,
-        last_name: names.last_name,
-        phone: recipientMsisdn
-      },
-      method,
-      recipientMsisdn,
-      description,
-      feeChargeMode: body.feeChargeMode,
-      metadata: { account_id: ctx.user.id, source: 'kora_studio' }
+    // Étape 1 : Stocker la transaction en DB AVANT l'appel API LigdiCash
+    const { error: preErr } = await ctx.sb.rpc('ligdicash_create_pending_payout', {
+      p_tx_id: txId,
+      p_payout_mode: payoutMode,
+      p_top_up_wallet: topUpWallet,
+      p_amount: amountInt,
+      p_currency: currency,
+      p_country: country,
+      p_recipient_phone: cleanPhone,
+      p_description: description,
+      p_request_payload: null
+    })
+    if (preErr) {
+      return safeError(res, 500, 'Impossible d’enregistrer la demande de retrait.', preErr)
+    }
+
+    // Étape 2 : Appeler le service LigdiCash (direct = /straight/payout, wallet = /withdrawal/create)
+    const pRes = payoutMode === 'wallet'
+      ? await ligdicashService.createPayout({
+          transactionId: txId,
+          amount: amountInt,
+          description,
+          phone: cleanPhone,
+          countryIso: country,
+          callbackUrl,
+          topUpWallet
+        })
+      : await ligdicashService.createDirectPayout({
+          transactionId: txId,
+          amount: amountInt,
+          description,
+          phone: cleanPhone,
+          countryIso: country,
+          callbackUrl
+        })
+
+    // Étape 3 : Persister token, requestPayload, createResponse & erreur éventuelle en DB
+    const { data: saved } = await ctx.sb.rpc('ligdicash_update_payout_creation', {
+      p_gate_secret: LIGDICASH_BFF_GATE,
+      p_tx_id: txId,
+      p_withdrawal_token: pRes.token || null,
+      p_request_payload: pRes.requestPayload || null,
+      p_create_response: pRes.raw || null,
+      p_error_detail: pRes.ok ? null : (pRes.wikiDetail || { error: pRes.error }),
+      p_status: pRes.ok ? 'pending' : 'nocompleted'
     })
 
     if (!pRes.ok) {
-      return sendJson(res, pRes.status, {
-        error: pRes.error,
-        code: pRes.errorCode
-      })
+      return sendJson(res, pRes.status || 422, { error: pRes.error, code: pRes.errorCode, txId })
     }
 
-    const payoutId = String(pRes.data?.id || '').trim()
-    const { data: saved } = await ctx.sb.rpc('saspay_upsert_payout', {
-      p_gate_secret: SASPAY_BFF_GATE,
-      p_account_id: ctx.user.id,
-      p_saspay_payout_id: payoutId,
-      p_idempotency_key: idempotencyKey,
-      p_amount: amountDecimal,
-      p_currency: currency,
-      p_country: country,
-      p_method: method,
-      p_recipient_msisdn: recipientMsisdn,
-      p_description: description,
-      p_status: 'PENDING'
-    })
-
     return sendJson(res, 201, {
-      payoutId,
+      txId,
+      payoutMode,
       status: 'PENDING',
-      idempotencyKey,
       payout: saved
     })
   }
 
-  // 3F. Vérification d'un retrait : GET /payouts/{payout_id}/verify/
+  // 3D. Vérification d'un retrait via le withdrawal_token stocké en DB
   if (action === 'payout-verify') {
-    const payoutId = String(body.payoutId || '').trim()
-    const vRes = await verifyPayout(payoutId)
-    if (!vRes.ok) {
-      return sendJson(res, vRes.status, { error: vRes.error, code: vRes.errorCode })
-    }
-    const tx = vRes.data || {}
-    const status = String(tx.status || 'PENDING').toUpperCase()
-    const { data: existing } = await ctx.sb
-      .from('saspay_payouts')
-      .select('idempotency_key,amount,currency,country,method,recipient_msisdn,description')
-      .eq('saspay_payout_id', payoutId)
-      .maybeSingle()
+    const txId = String(body.txId || '').trim()
+    if (!txId) return sendJson(res, 400, { error: 'Identifiant de retrait requis.' })
 
-    if (existing) {
-      await ctx.sb.rpc('saspay_upsert_payout', {
-        p_gate_secret: SASPAY_BFF_GATE,
-        p_account_id: ctx.user.id,
-        p_saspay_payout_id: payoutId,
-        p_idempotency_key: existing.idempotency_key,
-        p_amount: tx.requested_amount ? String(tx.requested_amount) : existing.amount,
-        p_currency: tx.currency || existing.currency,
-        p_country: existing.country,
-        p_method: existing.method,
-        p_recipient_msisdn: existing.recipient_msisdn,
-        p_description: existing.description,
-        p_status: status,
-        p_debited_amount: tx.debited_amount ? String(tx.debited_amount) : null,
-        p_net_amount: tx.net_amount ? String(tx.net_amount) : null,
-        p_fee_charge_mode: tx.fee_charge_mode ? String(tx.fee_charge_mode) : null,
-        p_reference: tx.reference || null,
-        p_external_reference: tx.external_reference || null
+    const { data: rec } = await ctx.sb.rpc('ligdicash_find_transaction_by_tx_id', {
+      p_gate_secret: LIGDICASH_BFF_GATE,
+      p_tx_id: txId
+    })
+    if (!rec || !rec.found || rec.kind !== 'payout') {
+      return sendJson(res, 404, { error: 'Retrait introuvable.' })
+    }
+    if (ctx.role !== 'admin' && rec.account_id !== ctx.user.id) {
+      return sendJson(res, 403, { error: 'Accès non autorisé.' })
+    }
+
+    if (rec.already_completed) {
+      return sendJson(res, 200, {
+        txId,
+        status: 'SUCCESS',
+        ligdicashStatus: 'completed',
+        operatorName: rec.operator_name || null
       })
     }
 
-    return sendJson(res, 200, {
-      payoutId,
-      status,
-      reference: tx.reference || payoutId,
-      debited_amount: tx.debited_amount || null,
-      net_amount: tx.net_amount || null,
-      currency: tx.currency || 'XOF'
-    })
-  }
-
-  // 3G. Transfert inter-wallet : POST /wallet-transfers/ (Admin uniquement, avec Idempotency-Key)
-  if (action === 'wallet-transfer') {
-    if (ctx.role !== 'admin') return sendJson(res, 403, { error: 'Action réservée aux administrateurs.' })
-    const idempotencyKey = normalizeIdempotencyKey(body.idempotencyKey, 'wtransfer')
-    const wRes = await createWalletTransfer({
-      idempotencyKey,
-      fromCountry: body.fromCountry,
-      toCountry: body.toCountry,
-      fromAmount: body.fromAmount
-    })
-    if (!wRes.ok) {
-      return sendJson(res, wRes.status, { error: wRes.error, code: wRes.errorCode })
+    if (!rec.token) {
+      return sendJson(res, 200, {
+        txId,
+        status: mapLigdicashStatusToUi(rec.status),
+        ligdicashStatus: normalizeLigdicashStatus(rec.status)
+      })
     }
-    return sendJson(res, 201, { transfer: wRes.data, idempotencyKey })
+
+    const confirm = await ligdicashService.confirmWithdrawal(rec.token)
+    if (!confirm.ok) {
+      return sendJson(res, confirm.status || 422, { error: confirm.error, code: confirm.errorCode })
+    }
+
+    const d = confirm.data || {}
+    const { data: updated } = await ctx.sb.rpc('ligdicash_apply_confirmed_payout', {
+      p_gate_secret: LIGDICASH_BFF_GATE,
+      p_tx_id: txId,
+      p_response_code: String(d.response_code || ''),
+      p_status: confirm.txStatus,
+      p_operator_name: d.operator_name ? String(d.operator_name) : null,
+      p_confirm_response: confirm.raw || {}
+    })
+
+    const finalStatus = updated?.status || confirm.txStatus
+    return sendJson(res, 200, {
+      txId,
+      status: mapLigdicashStatusToUi(finalStatus),
+      ligdicashStatus: finalStatus,
+      operatorName: d.operator_name || rec.operator_name || null
+    })
   }
 
   /* ==========================================================================
-     4. INITIALISATION D'UN PAIEMENT D'ABONNEMENT (Softpay ou Checkout hébergé)
+     4. INITIALISATION D'UN PAIEMENT D'ABONNEMENT (Payin redirect, straight, wallet)
+     Pattern fondamental : générer txId → stocker en DB → appeler LigdiCash → stocker token
      ========================================================================== */
   const { planId, billing, provider, customerRef, countryIso, networkCode, otp, flow } = body || {}
   const planSpec = PLAN_PRICES_XOF[planId]
@@ -510,130 +441,116 @@ export default async function handler(req, res) {
     return sendJson(res, 400, { error: 'Formule ou périodicité invalide.' })
   }
 
-  const amountDecimal = formatSaspayAmount(amountXof)
-  const origin = getOrigin(req)
-  const returnUrl = `${origin}/#/abonnement?saspay_return=1`
+  const iso = String(countryIso || 'ML').trim().toUpperCase()
+  const chosenFlow = flow === 'straight' ? 'straight' : flow === 'wallet' ? 'wallet' : 'redirect'
+  const txId = generateTransactionId('KORASUB')
+  const origin = getPublicOrigin(req)
+  const callbackUrl = getCallbackUrl(req)
+  const itemName = `Kora ${planSpec.label}`
   const description = `Abonnement Kora ${planSpec.label} (${billing === 'year' ? 'Annuel' : 'Mensuel'})`
   const names = splitCustomerName(ctx.user.user_metadata?.full_name || ctx.user.user_metadata?.name, ctx.user.email)
-  const email = ctx.user.email || 'client@kora.cinema'
-  const cleanPhone = String(customerRef || ctx.user.phone || '').replace(/\s+/g, '').trim()
+  const email = ctx.user.email || ''
+  const providerLabel = chosenFlow === 'redirect'
+    ? 'Paiement Mobile Money'
+    : (String(provider || networkCode || 'Mobile Money').trim())
 
-  // Cas 1 : Session de checkout hébergée par SasPay (POST /checkout-sessions/)
-  if (flow === 'hosted' || action === 'checkout-session') {
-    const sessRes = await createCheckoutSession({
-      amount: amountDecimal,
-      currency: 'XOF',
-      description,
-      country: countryIso || 'ML',
-      customerEmail: email,
-      customerName: `${names.first_name} ${names.last_name}`.trim(),
-      customerPhone: cleanPhone || undefined,
-      returnUrl,
-      metadata: {
-        account_id: ctx.user.id,
-        plan_id: planId,
-        billing
-      }
-    })
-
-    if (!sessRes.ok) {
-      return sendJson(res, sessRes.status, { error: sessRes.error, code: sessRes.errorCode })
-    }
-
-    const sessId = String(sessRes.data?.id || '').trim()
-    const checkoutUrl = String(sessRes.data?.checkout_url || '').trim()
-
-    await ctx.sb.rpc('saspay_register_pending_payment', {
-      p_payment_id: sessId,
-      p_idempotency_key: null,
-      p_plan_id: planId,
-      p_billing_cycle: billing,
-      p_amount_xof: amountXof,
-      p_amount_decimal: amountDecimal,
-      p_currency: 'XOF',
-      p_country_iso: countryIso || 'ML',
-      p_network_code: 'hosted_checkout',
-      p_provider_label: 'SasPay Checkout',
-      p_checkout_url: checkoutUrl
-    })
-
-    return sendJson(res, 201, {
-      flow: 'hosted',
-      sessionId: sessId,
-      slug: sessRes.data?.slug || '',
-      status: 'PENDING',
-      checkoutUrl,
-      requiresRedirect: Boolean(checkoutUrl),
-      amount: amountDecimal,
-      currency: 'XOF'
-    })
-  }
-
-  // Cas 2 : Paiement direct Softpay (POST /payments/softpay/ avec Idempotency-Key)
-  const route = resolveSaspayNetwork({ countryIso, networkCode, provider })
-  if (!route.isGlobal && !cleanPhone) {
-    return sendJson(res, 400, { error: 'Saisissez votre numéro de téléphone mobile money.' })
-  }
-
-  const idempotencyKey = normalizeIdempotencyKey(body.idempotencyKey, `sub-${ctx.user.id.slice(0, 8)}-${planId}-${billing}`)
-  const softRes = await initiateSoftpay({
-    idempotencyKey,
-    amount: amountDecimal,
-    currency: 'XOF',
-    country: route.country,
-    network: route.network,
-    description,
-    customer: {
-      email,
-      first_name: names.first_name,
-      last_name: names.last_name,
-      phone: cleanPhone || '+22370000000'
-    },
-    otp: otp ? String(otp).trim() : undefined,
-    returnUrl: route.isGlobal ? returnUrl : undefined,
-    metadata: {
-      account_id: ctx.user.id,
-      plan_id: planId,
-      billing
-    }
-  })
-
-  if (!softRes.ok) {
-    return sendJson(res, softRes.status, {
-      error: softRes.error,
-      code: softRes.errorCode,
-      otpRequired: softRes.errorCode === 'prepayment_otp_missing',
-      otpInstructions: route.otpInstructions || ''
-    })
-  }
-
-  const paymentId = String(softRes.data?.id || '').trim()
-  const checkoutUrl = String(softRes.data?.checkout_url || '').trim()
-
-  await ctx.sb.rpc('saspay_register_pending_payment', {
-    p_payment_id: paymentId,
-    p_idempotency_key: idempotencyKey,
+  // Étape 1 : Stocker la transaction en DB AVANT tout appel API LigdiCash
+  const { error: createDbErr } = await ctx.sb.rpc('ligdicash_create_pending_payment', {
+    p_tx_id: txId,
     p_plan_id: planId,
     p_billing_cycle: billing,
     p_amount_xof: amountXof,
-    p_amount_decimal: amountDecimal,
     p_currency: 'XOF',
-    p_country_iso: route.country,
-    p_network_code: route.network,
-    p_provider_label: route.label,
-    p_checkout_url: checkoutUrl
+    p_country_iso: iso,
+    p_network_code: chosenFlow === 'redirect' ? 'redirect' : String(networkCode || chosenFlow),
+    p_provider_label: providerLabel,
+    p_request_payload: null
+  })
+  if (createDbErr) {
+    return safeError(res, 500, 'Impossible de préparer la transaction.', createDbErr)
+  }
+
+  // Étape 2 : Appeler LigdiCashService selon le flux choisi
+  let apiRes
+  if (chosenFlow === 'redirect') {
+    apiRes = await ligdicashService.createPayinInvoice({
+      transactionId: txId,
+      itemName,
+      itemDescription: description,
+      amount: amountXof,
+      currency: 'XOF',
+      description,
+      customerFirstname: names.firstname,
+      customerLastname: names.lastname,
+      customerEmail: email,
+      websiteUrl: origin,
+      cancelUrl: `${origin}/#/abonnement?ligdicash_cancel=1&txId=${encodeURIComponent(txId)}`,
+      returnUrl: `${origin}/#/abonnement?ligdicash_return=1&txId=${encodeURIComponent(txId)}`,
+      callbackUrl
+    })
+  } else if (chosenFlow === 'wallet') {
+    apiRes = await ligdicashService.debitWalletWithOtp({
+      transactionId: txId,
+      itemName,
+      itemDescription: description,
+      amount: amountXof,
+      currency: 'XOF',
+      description,
+      phone: customerRef,
+      countryIso: iso,
+      otp,
+      customerFirstname: names.firstname,
+      customerLastname: names.lastname,
+      customerEmail: email,
+      websiteUrl: origin,
+      callbackUrl
+    })
+  } else {
+    apiRes = await ligdicashService.createStraightPayin({
+      transactionId: txId,
+      itemName,
+      itemDescription: description,
+      amount: amountXof,
+      currency: 'XOF',
+      description,
+      phone: customerRef,
+      countryIso: iso,
+      otp: otp || '',
+      customerFirstname: names.firstname,
+      customerLastname: names.lastname,
+      customerEmail: email,
+      websiteUrl: origin,
+      callbackUrl
+    })
+  }
+
+  // Étape 3 : Enregistrer le token de création + payloads en DB (jamais de livraison ici !)
+  await ctx.sb.rpc('ligdicash_update_payment_creation', {
+    p_gate_secret: LIGDICASH_BFF_GATE,
+    p_tx_id: txId,
+    p_invoice_token: apiRes.token || null,
+    p_checkout_url: apiRes.paymentUrl || null,
+    p_request_payload: apiRes.requestPayload || null,
+    p_create_response: apiRes.raw || null,
+    p_error_detail: apiRes.ok ? null : (apiRes.wikiDetail || { error: apiRes.error }),
+    p_status: apiRes.ok ? 'pending' : 'failed'
   })
 
+  if (!apiRes.ok) {
+    return sendJson(res, apiRes.status || 422, {
+      error: apiRes.error,
+      code: apiRes.errorCode,
+      txId
+    })
+  }
+
   return sendJson(res, 201, {
-    flow: 'softpay',
-    paymentId,
-    status: String(softRes.data?.status || 'PENDING').toUpperCase(),
-    checkoutUrl,
-    requiresRedirect: Boolean(checkoutUrl),
-    idempotencyKey,
-    network: route.network,
-    country: route.country,
-    amount: amountDecimal,
+    flow: chosenFlow,
+    txId,
+    status: 'PENDING',
+    paymentUrl: apiRes.paymentUrl || '',
+    requiresRedirect: Boolean(apiRes.paymentUrl),
+    amount: amountXof,
     currency: 'XOF'
   })
 }

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiGet, apiPost, authErrorMessage, AuthUser, consumeAuthRedirectTokens, uploadFileToSignedUrl } from '../api'
 import { GoogleAuthButton } from '../auth'
-import { createIntentIdempotencyKey, SASPAY_COUNTRIES } from '../billing'
+import { LIGDICASH_COUNTRIES } from '../billing'
 import { Icon, MaintenancePage, Select } from '../ui'
 
 function KoraStudioIcon({ size = 34 }: { size?: number }) {
@@ -914,6 +914,44 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   const [busy, setBusy] = useState(false)
   const [progressPct, setProgressPct] = useState(0)
   const [statusMsg, setStatusMsg] = useState('')
+  const [ytImportUrl, setYtImportUrl] = useState('')
+  const [ytImportBusy, setYtImportBusy] = useState(false)
+  const [ytImportMsg, setYtImportMsg] = useState('')
+  const [ytImportErr, setYtImportErr] = useState('')
+
+  const runYoutubePrefill = async () => {
+    if (!ytImportUrl.trim()) return
+    setYtImportBusy(true); setYtImportErr(''); setYtImportMsg('')
+    const r = await apiPost<{ preview: any; error?: string }>('/api/studio?action=import-youtube-preview', { url: ytImportUrl.trim() })
+    setYtImportBusy(false)
+    if (!r.ok || !r.data.preview) {
+      setYtImportErr(r.data.error || 'Impossible d’analyser ce lien YouTube.')
+      return
+    }
+    const p = r.data.preview
+    const nextType: StudioTitle['type'] = ['series', 'film', 'doc', 'short'].includes(p.type) ? p.type : 'short'
+    setType(nextType)
+    if (p.title) setTitle(p.title)
+    if (p.synopsis_short) setSynShort(p.synopsis_short)
+    if (p.synopsis_long) setSynLong(p.synopsis_long)
+    if (p.year) setYear(String(p.year))
+    if (p.duration_min) setDur(String(p.duration_min))
+    if (p.director) setDirector(p.director)
+    if (p.poster_url) { setPosterFile(null); setPosterUrl(p.poster_url) }
+    if (p.backdrop_url) { setBackdropFile(null); setBackdropUrl(p.backdrop_url) }
+    if (Array.isArray(p.episodes) && p.episodes.length > 0) {
+      setEpisodes(p.episodes.map((ep: any, idx: number) => ({
+        localId: `ep-imp-${Date.now()}-${idx}`,
+        season: Number(ep.season) || 1,
+        number: Number(ep.number) || (idx + 1),
+        title: ep.title || `Épisode ${idx + 1}`,
+        synopsis: ep.synopsis || '',
+        duration_min: Number(ep.duration_min) || 20,
+        intro_end_sec: 0
+      })))
+    }
+    setYtImportMsg('Fiche, couverture et détails pré-remplis ! Vérifiez les informations puis ajoutez vos fichiers vidéo à l’étape 3.')
+  }
 
   const handleCoverFile = async (file: File | undefined, kind: 'poster' | 'backdrop') => {
     if (!file || !file.type.startsWith('image/')) return
@@ -1113,6 +1151,32 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         <div className="panel form" style={{ maxWidth: 'none' }}>
           {step === 1 && (
             <>
+              {!initial && (
+                <div className="ep-studio-item" style={{ marginBottom: 4 }}>
+                  <div className="ep-studio-head">
+                    <strong>Import Express depuis YouTube (vidéo ou playlist)</strong>
+                  </div>
+                  <p className="mu" style={{ fontSize: '0.84rem' }}>
+                    Collez le lien d’une de vos vidéos ou playlists YouTube pour pré-remplir la couverture, le titre, le synopsis et les épisodes.
+                  </p>
+                  <div className="inline" style={{ margin: 0 }}>
+                    <input
+                      className="field"
+                      value={ytImportUrl}
+                      onChange={e => setYtImportUrl(e.target.value)}
+                      placeholder="https://www.youtube.com/watch?v=... ou playlist"
+                      aria-label="Lien YouTube à pré-remplir"
+                    />
+                    <button type="button" className="btn p" disabled={ytImportBusy || !ytImportUrl.trim()} onClick={runYoutubePrefill}>
+                      <Icon n="sparkles" s={16} />
+                      {ytImportBusy ? 'Analyse…' : 'Pré-remplir'}
+                    </button>
+                  </div>
+                  {ytImportMsg && <p className="status-box" role="status">{ytImportMsg}</p>}
+                  {ytImportErr && <p className="err-msg" role="alert">{ytImportErr}</p>}
+                </div>
+              )}
+
               <h2>1. Page de couverture & bannière</h2>
               <div className="inline">
                 <label>Format de l’œuvre
@@ -1414,16 +1478,16 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
 
 function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void }) {
   const [countryIso, setCountryIso] = useState('ML')
-  const [method, setMethod] = useState('orange_ml')
+  const [payoutMode, setPayoutMode] = useState<'direct' | 'wallet'>('direct')
+  const [topUpWallet, setTopUpWallet] = useState<1 | 0>(1)
   const [msisdn, setMsisdn] = useState('')
-  const [amount, setAmount] = useState('10000.00')
+  const [amount, setAmount] = useState('10000')
   const [desc, setDesc] = useState('Reversement revenus créateur Kora Studio')
-  const [idempKey, setIdempKey] = useState(() => createIntentIdempotencyKey('payout'))
   const [payouts, setPayouts] = useState<any[]>([])
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
 
-  const activeCountry = SASPAY_COUNTRIES.find(c => c.iso === countryIso) || SASPAY_COUNTRIES[0]
+  const activeCountry = LIGDICASH_COUNTRIES.find(c => c.iso === countryIso) || LIGDICASH_COUNTRIES[0]
 
   const loadPayouts = async () => {
     const r = await apiGet<{ payouts: any[] }>('/api/checkout?action=payouts')
@@ -1432,13 +1496,6 @@ function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 
 
   useEffect(() => { loadPayouts() }, [])
 
-  const onCountryChange = (iso: string) => {
-    setCountryIso(iso)
-    const c = SASPAY_COUNTRIES.find(x => x.iso === iso)
-    if (c && c.networks.length) setMethod(c.networks[0].code)
-    setIdempKey(createIntentIdempotencyKey('payout'))
-  }
-
   const submitPayout = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!msisdn.trim()) return
@@ -1446,30 +1503,30 @@ function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 
     const r = await apiPost('/api/checkout?action=payout-init', {
       country: countryIso,
       currency: activeCountry.currency,
-      method,
+      payoutMode,
+      topUpWallet: payoutMode === 'wallet' ? topUpWallet : undefined,
       msisdn: msisdn.trim(),
       amount: amount.trim(),
-      description: desc.trim(),
-      idempotencyKey: idempKey
+      description: desc.trim()
     })
     setBusy(false)
     if (!r.ok) {
-      if (r.data.code && r.data.code !== 'network_error' && r.data.code !== 'rate_limited') {
-        setIdempKey(createIntentIdempotencyKey('payout'))
-      }
       setMsg(r.data.error || 'Retrait impossible.')
       return
     }
-    setIdempKey(createIntentIdempotencyKey('payout'))
     setMsisdn('')
-    setMsg(`Demande de retrait enregistrée (${r.data.payoutId}). Cliquez sur « Vérifier » pour suivre son avancement.`)
-    notify('Demande de retrait enregistrée !', 'ok')
+    setMsg(
+      payoutMode === 'direct'
+        ? `Retrait Mobile Money initié (${r.data.txId}). Le statut sera mis à jour automatiquement ou via « Vérifier ».`
+        : `Retrait vers votre compte LigdiCash enregistré (${r.data.txId}). Cliquez sur « Vérifier » pour confirmer.`
+    )
+    notify('Demande de retrait initiée !', 'ok')
     loadPayouts()
   }
 
-  const verifyOne = async (payoutId: string) => {
+  const verifyOne = async (txId: string) => {
     setBusy(true)
-    const r = await apiPost('/api/checkout?action=payout-verify', { payoutId })
+    const r = await apiPost('/api/checkout?action=payout-verify', { txId })
     setBusy(false)
     if (!r.ok) {
       notify(r.data.error || 'Vérification impossible.', 'err')
@@ -1485,46 +1542,55 @@ function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 
       <div>
         <h2>Retrait de revenus Mobile Money</h2>
         <p className="mu">
-          Demandez un reversement direct vers votre numéro Mobile Money dans la devise de votre pays.
+          Demandez un reversement direct vers votre numéro Mobile Money ou vers votre portefeuille LigdiCash.
         </p>
       </div>
 
       <form className="form" style={{ maxWidth: 'none' }} onSubmit={submitPayout}>
         <div className="inline">
           <label>Pays du bénéficiaire
-            <Select value={countryIso} onChange={e => onCountryChange(e.target.value)}>
-              {SASPAY_COUNTRIES.map(c => (
+            <Select value={countryIso} onChange={e => setCountryIso(e.target.value)}>
+              {LIGDICASH_COUNTRIES.map(c => (
                 <option key={c.iso} value={c.iso}>{c.name} ({c.currency})</option>
               ))}
             </Select>
           </label>
-          <label>Opérateur Mobile Money
-            <Select value={method} onChange={e => { setMethod(e.target.value); setIdempKey(createIntentIdempotencyKey('payout')) }}>
-              {activeCountry.networks.map(n => (
-                <option key={n.code} value={n.code}>{n.label}</option>
-              ))}
+          <label>Mode de versement
+            <Select value={payoutMode} onChange={e => setPayoutMode(e.target.value === 'wallet' ? 'wallet' : 'direct')}>
+              <option value="direct">Mobile Money direct (Orange, Moov, MTN…)</option>
+              <option value="wallet">Portefeuille LigdiCash</option>
             </Select>
           </label>
           <label>Montant ({activeCountry.currency})
             <input
               className="field narrow"
               required
+              inputMode="numeric"
               value={amount}
-              onChange={e => { setAmount(e.target.value); setIdempKey(createIntentIdempotencyKey('payout')) }}
-              placeholder="10000.00"
+              onChange={e => setAmount(e.target.value)}
+              placeholder="10000"
             />
           </label>
         </div>
 
+        {payoutMode === 'wallet' && (
+          <label>Destination du portefeuille
+            <Select value={String(topUpWallet)} onChange={e => setTopUpWallet(e.target.value === '0' ? 0 : 1)}>
+              <option value="1">Créditer le portefeuille LigdiCash (instantané)</option>
+              <option value="0">Créditer puis transférer automatiquement vers Mobile Money lié</option>
+            </Select>
+          </label>
+        )}
+
         <div className="inline">
-          <label>Numéro Mobile Money du bénéficiaire
+          <label>Numéro du bénéficiaire ({activeCountry.name})
             <input
               className="field"
               required
               inputMode="tel"
               placeholder={`${activeCountry.dialCode} 76 00 00 00`}
               value={msisdn}
-              onChange={e => { setMsisdn(e.target.value); setIdempKey(createIntentIdempotencyKey('payout')) }}
+              onChange={e => setMsisdn(e.target.value)}
             />
           </label>
           <label>Motif
@@ -1546,30 +1612,33 @@ function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 
         <div className="tw" style={{ marginTop: 12 }}>
           <table>
             <thead>
-              <tr><th>Référence</th><th>Pays / Réseau</th><th>Numéro</th><th>Montant</th><th>Net reçu</th><th>Statut</th><th>Action</th></tr>
+              <tr><th>Référence</th><th>Pays / Mode</th><th>Numéro</th><th>Montant</th><th>Opérateur</th><th>Statut</th><th>Action</th></tr>
             </thead>
             <tbody>
-              {payouts.map(p => (
-                <tr key={p.id}>
-                  <td>{p.saspay_payout_id || p.idempotency_key}</td>
-                  <td>{p.country} · {p.method}</td>
-                  <td>{p.recipient_msisdn}</td>
-                  <td>{p.amount} {p.currency}</td>
-                  <td>{p.net_amount ? `${p.net_amount} ${p.currency}` : '—'}</td>
-                  <td>
-                    <span className={p.status === 'SUCCESS' ? 'pill-ok' : p.status === 'FAILED' ? 'pill-accent' : 'pill-spec'}>
-                      {p.status === 'SUCCESS' ? 'Validé' : p.status === 'FAILED' ? 'Refusé' : 'En cours'}
-                    </span>
-                  </td>
-                  <td>
-                    {p.saspay_payout_id && (
-                      <button type="button" className="lnk" disabled={busy} onClick={() => verifyOne(p.saspay_payout_id)}>
-                        Vérifier
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {payouts.map(p => {
+                const st = String(p.status || '').toLowerCase()
+                return (
+                  <tr key={p.id}>
+                    <td>{p.tx_id}</td>
+                    <td>{p.country} · {p.payout_mode === 'wallet' ? 'Wallet' : 'Direct'}</td>
+                    <td>{p.recipient_phone}</td>
+                    <td>{Number(p.amount || 0).toLocaleString('fr-FR')} {p.currency}</td>
+                    <td>{p.operator_name || '—'}</td>
+                    <td>
+                      <span className={st === 'completed' ? 'pill-ok' : st === 'nocompleted' ? 'pill-accent' : 'pill-spec'}>
+                        {st === 'completed' ? 'Validé' : st === 'nocompleted' ? 'Refusé' : 'En cours'}
+                      </span>
+                    </td>
+                    <td>
+                      {p.tx_id && st !== 'completed' && (
+                        <button type="button" className="lnk" disabled={busy} onClick={() => verifyOne(p.tx_id)}>
+                          Vérifier
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
             </tbody>
           </table>
         </div>

@@ -43,7 +43,7 @@ export function Admin({ q }: { q: URLSearchParams }) {
   }
 
   const tabs: [string, string][] = role === 'admin'
-    ? [['stats', 'Pilotage & Métriques'], ['ads', 'Publicités'], ['titles', 'Métadonnées catalogue'], ['rights', 'Droits par pays'], ['users', 'Comptes & Rôles'], ['reports', 'Signalements']]
+    ? [['stats', 'Pilotage & Métriques'], ['ads', 'Publicités'], ['titles', 'Métadonnées catalogue'], ['import', 'Import & Catalogue libre'], ['rights', 'Droits par pays'], ['users', 'Comptes & Rôles'], ['reports', 'Signalements']]
     : [['reports', 'Signalements']]
   const defaultTab = role === 'admin' ? 'stats' : 'reports'
   const tab = tabs.some(([k]) => k === q.get('t')) ? (q.get('t') as string) : defaultTab
@@ -72,6 +72,7 @@ export function Admin({ q }: { q: URLSearchParams }) {
       {tab === 'stats' && <Stats />}
       {tab === 'ads' && <AdsManager />}
       {tab === 'titles' && (id && id !== 'new' ? <MetadataEditor key={id} id={id} /> : <List />)}
+      {tab === 'import' && <CatalogImporter />}
       {tab === 'rights' && <RightsManager />}
       {tab === 'users' && <UsersManager />}
       {tab === 'reports' && <Reports />}
@@ -89,12 +90,11 @@ function Stats() {
     bucket: 'kora-videos',
     maxVideoMb: 50
   })
-  const [saspayStatus, setSaspayStatus] = useState<{ configured: boolean; webhookConfigured: boolean; mode: string }>({
+  const [paymentStatus, setPaymentStatus] = useState<{ configured: boolean; mode: string }>({
     configured: false,
-    webhookConfigured: false,
     mode: 'unconfigured'
   })
-  const [saspayTestMsg, setSaspayTestMsg] = useState('')
+  const [paymentTestMsg, setPaymentTestMsg] = useState('')
   const [err, setErr] = useState('')
   const [maintDraft, setMaintDraft] = useState(maintenanceMessage)
   const [ctrlBusy, setCtrlBusy] = useState(false)
@@ -102,13 +102,13 @@ function Stats() {
   useEffect(() => { setMaintDraft(maintenanceMessage) }, [maintenanceMessage])
 
   useEffect(() => {
-    apiGet<{ stats: any; logs: any[]; r2Status?: any; saspayStatus?: any }>('/api/admin?action=stats').then(r => {
+    apiGet<{ stats: any; logs: any[]; r2Status?: any; paymentStatus?: any }>('/api/admin?action=stats').then(r => {
       if (!r.ok) setErr(r.data.error || 'Erreur de chargement.')
       else {
         setS(r.data.stats)
         setLogs(r.data.logs || [])
         if (r.data.r2Status) setR2Status(r.data.r2Status)
-        if (r.data.saspayStatus) setSaspayStatus(r.data.saspayStatus)
+        if (r.data.paymentStatus) setPaymentStatus(r.data.paymentStatus)
       }
     })
   }, [])
@@ -256,35 +256,34 @@ function Stats() {
           <div className="control-card">
             <div className="control-top">
               <div>
-                <strong>Service de Paiement (Mobile Money & Carte)</strong>
+                <strong>Service de Paiement Mobile Money (LigdiCash)</strong>
                 <p className="mu">
-                  {saspayStatus.configured
-                    ? `Connecté (${saspayStatus.mode === 'live' ? 'Mode Réel' : 'Mode Test'}) · Confirmations automatiques ${saspayStatus.webhookConfigured ? 'actives' : 'en attente'}.`
-                    : 'Prêt pour l’encaissement (Orange Money, Wave, Moov Money, MTN MoMo, Carte) et les retraits créateurs.'}
+                  {paymentStatus.configured
+                    ? 'Connecté et prêt pour les encaissements Mobile Money, confirmations automatiques et retraits créateurs.'
+                    : 'Prêt pour l’encaissement Mobile Money (Orange Money, Moov Africa, MTN MoMo, Airtel, LigdiCash) et les retraits créateurs.'}
                 </p>
               </div>
-              <span className={saspayStatus.configured ? 'pill-ok' : 'pill-spec'}>
-                {saspayStatus.configured ? (saspayStatus.mode === 'live' ? 'Mode Réel' : 'Mode Test') : 'Configuration requise'}
+              <span className={paymentStatus.configured ? 'pill-ok' : 'pill-spec'}>
+                {paymentStatus.configured ? 'Connecté' : 'Configuration requise'}
               </span>
             </div>
-            {saspayTestMsg && <p className="status-box" role="status">{saspayTestMsg}</p>}
+            {paymentTestMsg && <p className="status-box" role="status">{paymentTestMsg}</p>}
             <div className="btns flush">
               <button
                 type="button"
                 className="btn"
                 disabled={ctrlBusy}
                 onClick={async () => {
-                  setCtrlBusy(true); setSaspayTestMsg('Vérification du service de paiement…')
-                  const cRes = await apiGet<{ countries?: any[] }>('/api/checkout?action=countries')
-                  const rRes = await apiGet<{ rates?: any[]; error?: string }>('/api/checkout?action=my-rates')
+                  setCtrlBusy(true); setPaymentTestMsg('Vérification du service de paiement…')
+                  const cfgRes = await apiGet<{ configured?: boolean; catalog?: Record<string, any> }>('/api/checkout?action=config')
                   setCtrlBusy(false)
-                  const count = Array.isArray(cRes.data?.countries) ? cRes.data.countries.length : 0
-                  if (rRes.ok && Array.isArray(rRes.data?.rates)) {
-                    setSaspayTestMsg(`Service opérationnel : ${count} pays disponibles · ${rRes.data.rates.length} réseaux actifs.`)
-                  } else if (cRes.ok) {
-                    setSaspayTestMsg(`Service joignable (${count} pays disponibles). ${rRes.data?.error || ''}`.trim())
+                  const count = cfgRes.data?.catalog ? Object.keys(cfgRes.data.catalog).length : 0
+                  if (cfgRes.ok && cfgRes.data?.configured) {
+                    setPaymentTestMsg(`Service LigdiCash opérationnel : ${count} pays couverts en Afrique de l’Ouest et Centrale.`)
+                  } else if (cfgRes.ok) {
+                    setPaymentTestMsg(`Passerelle prête (${count} pays couverts) · en attente des identifiants marchands LigdiCash.`)
                   } else {
-                    setSaspayTestMsg('Service de paiement momentanément indisponible.')
+                    setPaymentTestMsg('Service de paiement momentanément indisponible.')
                   }
                 }}
               >
@@ -561,6 +560,7 @@ function List() {
             <option value="short">Courts-métrages</option>
           </Select>
           <input className="field narrow" type="search" value={q} onChange={e => setQ(e.target.value)} placeholder="Filtrer un titre…" aria-label="Filtrer les contenus" />
+          <a className="btn p" href="#/admin?t=import"><Icon n="plus" s={16} />Import Express & CC-BY</a>
         </div>
       </div>
       <Table
@@ -1155,6 +1155,473 @@ function AdsManager() {
           ])}
         />
       </section>
+    </div>
+  )
+}
+
+type ImportedEpisodeDraft = {
+  videoId: string
+  season: number
+  number: number
+  title: string
+  synopsis: string
+  duration_min: number
+  thumbnail_url: string
+  selected: boolean
+}
+
+type ImportedPreview = {
+  kind: 'video' | 'playlist' | 'channel'
+  title: string
+  type: string
+  year: number
+  duration_min: number
+  country: string
+  original_language: string
+  director: string
+  synopsis_short: string
+  synopsis_long: string
+  poster_url: string
+  backdrop_url: string
+  episodes: ImportedEpisodeDraft[]
+}
+
+function CatalogImporter() {
+  const { reloadCatalog, toast } = useApp()
+  const [subTab, setSubTab] = useState<'youtube' | 'cc'>('youtube')
+
+  // État Import Express YouTube
+  const [ytUrl, setYtUrl] = useState('')
+  const [ytBusy, setYtBusy] = useState(false)
+  const [ytErr, setYtErr] = useState('')
+  const [preview, setPreview] = useState<ImportedPreview | null>(null)
+  const [importMode, setImportMode] = useState<'single_title' | 'separate_items'>('single_title')
+  const [initStatus, setInitStatus] = useState<'draft' | 'published'>('draft')
+  const [ageRating, setAgeRating] = useState('Tous')
+  const [genres, setGenres] = useState<any[]>([])
+  const [langs, setLangs] = useState<any[]>([])
+  const [selGenres, setSelGenres] = useState<number[]>([])
+  const [commitResult, setCommitResult] = useState<{ count: number; status: string } | null>(null)
+
+  // État Explorateur Catalogue Libre (CC-BY & Domaine public)
+  const [ccSource, setCcSource] = useState<'archive' | 'youtube_cc'>('archive')
+  const [ccPreset, setCcPreset] = useState<'africa' | 'docs' | 'shorts' | 'classics'>('africa')
+  const [ccQuery, setCcQuery] = useState('')
+  const [ccItems, setCcItems] = useState<any[]>([])
+  const [ccLoading, setCcLoading] = useState(false)
+  const [ccErr, setCcErr] = useState('')
+  const [ccCountry, setCcCountry] = useState('Afrique')
+  const [ccType, setCcType] = useState('auto')
+  const [ccStatus, setCcStatus] = useState<'published' | 'draft'>('published')
+  const [importingIds, setImportingIds] = useState<Record<string, boolean>>({})
+  const [importedMap, setImportedMap] = useState<Record<string, { id: number; playable: boolean; status: string }>>({})
+
+  useEffect(() => {
+    apiGet<{ genres: any[]; langs: any[] }>('/api/admin?action=title-detail&id=new').then(r => {
+      if (r.ok) {
+        setGenres(r.data.genres || [])
+        setLangs(r.data.langs || [])
+      }
+    })
+  }, [])
+
+  const runCcSearch = async (nextSource = ccSource, nextPreset = ccPreset, nextQuery = ccQuery) => {
+    setCcLoading(true); setCcErr('')
+    const qs = new URLSearchParams({
+      action: 'cc-search',
+      source: nextSource,
+      preset: nextPreset,
+      q: nextQuery.trim()
+    })
+    const r = await apiGet<{ items: any[]; error?: string }>(`/api/admin?${qs.toString()}`)
+    setCcLoading(false)
+    if (!r.ok) {
+      setCcErr(r.data.error || 'Recherche temporairement indisponible.')
+      setCcItems([])
+      return
+    }
+    setCcItems(r.data.items || [])
+  }
+
+  useEffect(() => {
+    if (subTab === 'cc' && ccItems.length === 0 && !ccLoading) {
+      runCcSearch('archive', 'africa', '')
+    }
+  }, [subTab])
+
+  const analyzeUrl = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!ytUrl.trim()) return
+    setYtBusy(true); setYtErr(''); setCommitResult(null)
+    const r = await apiPost<{ preview: any; error?: string }>('/api/admin?action=import-preview', { url: ytUrl.trim() })
+    setYtBusy(false)
+    if (!r.ok || !r.data.preview) {
+      setYtErr(r.data.error || 'Impossible d’analyser ce lien YouTube.')
+      return
+    }
+    const p = r.data.preview
+    const eps: ImportedEpisodeDraft[] = Array.isArray(p.episodes)
+      ? p.episodes.map((ep: any) => ({ ...ep, selected: true }))
+      : []
+    setPreview({ ...p, episodes: eps })
+    setImportMode(p.kind === 'channel' ? 'separate_items' : 'single_title')
+    setInitStatus('draft')
+  }
+
+  const commitImport = async () => {
+    if (!preview) return
+    setYtBusy(true); setYtErr(''); setCommitResult(null)
+    const selectedEpisodes = preview.episodes.filter(e => e.selected)
+    const r = await apiPost<{ createdCount: number; error?: string }>('/api/admin?action=import-commit', {
+      mode: preview.episodes.length ? importMode : 'single_title',
+      status: initStatus,
+      country: preview.country,
+      original_language: preview.original_language,
+      age_rating: ageRating,
+      genres: selGenres,
+      item: preview,
+      selectedEpisodes
+    })
+    setYtBusy(false)
+    if (!r.ok) {
+      setYtErr(r.data.error || 'Impossible de finaliser l’import.')
+      return
+    }
+    const count = r.data.createdCount || 1
+    setCommitResult({ count, status: initStatus })
+    toast(`${count} fiche${count > 1 ? 's' : ''} importée${count > 1 ? 's' : ''} dans Kora !`, 'ok')
+    reloadCatalog()
+  }
+
+  const importCcItem = async (item: any) => {
+    const key = `${item.source}:${item.externalId}`
+    setImportingIds(m => ({ ...m, [key]: true }))
+    const r = await apiPost<{ ok: boolean; id: number; playable: boolean; status: string; error?: string }>('/api/admin?action=cc-import', {
+      source: item.source,
+      externalId: item.externalId,
+      title: item.title,
+      director: item.director,
+      year: item.year,
+      duration_min: item.duration_min,
+      synopsis: item.synopsis,
+      poster_url: item.poster_url,
+      backdrop_url: item.backdrop_url,
+      licenseLabel: item.licenseLabel,
+      country: ccCountry,
+      type: ccType,
+      status: ccStatus
+    })
+    setImportingIds(m => ({ ...m, [key]: false }))
+    if (!r.ok) {
+      toast(r.data.error || 'Importation impossible.', 'err')
+      return
+    }
+    setImportedMap(m => ({ ...m, [key]: { id: r.data.id, playable: r.data.playable, status: r.data.status } }))
+    toast(
+      r.data.playable
+        ? `« ${item.title} » ajouté avec lecture immédiate !`
+        : `Fiche « ${item.title} » ajoutée au catalogue.`,
+      'ok'
+    )
+    reloadCatalog()
+  }
+
+  const selectedCount = preview ? preview.episodes.filter(e => e.selected).length : 0
+
+  return (
+    <div className="admin-dash">
+      <div className="chips" role="tablist" aria-label="Outils d’import catalogue">
+        <button type="button" role="tab" aria-selected={subTab === 'youtube'} className={'chip' + (subTab === 'youtube' ? ' on' : '')} onClick={() => setSubTab('youtube')}>
+          Import Express (Lien YouTube)
+        </button>
+        <button type="button" role="tab" aria-selected={subTab === 'cc'} className={'chip' + (subTab === 'cc' ? ' on' : '')} onClick={() => setSubTab('cc')}>
+          Catalogue Libre (CC-BY & Domaine public)
+        </button>
+      </div>
+
+      {subTab === 'youtube' && (
+        <section className="panel form" style={{ maxWidth: 'none' }}>
+          <div>
+            <h2>Import Express depuis YouTube</h2>
+            <p className="mu">
+              Collez le lien d’une vidéo, d’une playlist (web-série) ou d’une chaîne partenaire. Kora récupère automatiquement le titre, les résumés, la couverture HD et tous les épisodes numérotés — sans lecteur YouTube, prêts pour vos fichiers vidéo.
+            </p>
+          </div>
+
+          <form className="inline" onSubmit={analyzeUrl}>
+            <label style={{ flex: 3, minWidth: 260 }}>Lien YouTube (vidéo, playlist ou chaîne @…)
+              <input
+                className="field"
+                required
+                value={ytUrl}
+                onChange={e => setYtUrl(e.target.value)}
+                placeholder="https://www.youtube.com/playlist?list=... ou https://www.youtube.com/@chaine"
+              />
+            </label>
+            <button type="submit" className="btn p" disabled={ytBusy}>
+              <Icon n="search" s={17} />
+              {ytBusy ? 'Analyse en cours…' : 'Analyser le lien'}
+            </button>
+          </form>
+
+          {ytErr && <p className="err-msg" role="alert">{ytErr}</p>}
+          {commitResult && (
+            <div className="status-box" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+              <span>
+                <strong>{commitResult.count} œuvre{commitResult.count > 1 ? 's' : ''} importée{commitResult.count > 1 ? 's' : ''}</strong>{' '}
+                ({commitResult.status === 'published' ? 'publiée(s) dans le catalogue' : 'enregistrée(s) en brouillon privé'}).
+              </span>
+              <a className="btn p" href="#/admin?t=titles">Voir dans Métadonnées catalogue →</a>
+            </div>
+          )}
+
+          {preview && (
+            <div className="form" style={{ marginTop: 10 }}>
+              <div className="import-preview-head">
+                {preview.poster_url
+                  ? <img className="thumb" src={preview.poster_url} alt={preview.title} />
+                  : <div className="thumb placeholder">Aucune affiche</div>}
+                <div className="form">
+                  <label>Titre sur Kora
+                    <input className="field" value={preview.title} onChange={e => setPreview(p => p ? { ...p, title: e.target.value } : p)} />
+                  </label>
+                  <div className="inline">
+                    <label>Format
+                      <Select value={preview.type} onChange={e => setPreview(p => p ? { ...p, type: e.target.value } : p)}>
+                        {TYPES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+                      </Select>
+                    </label>
+                    <label>Pays
+                      <Select value={preview.country} onChange={e => setPreview(p => p ? { ...p, country: e.target.value } : p)}>
+                        {COUNTRIES.map(c => <option key={c} value={c}>{c}</option>)}
+                      </Select>
+                    </label>
+                    <label>Langue
+                      <Select value={preview.original_language} onChange={e => setPreview(p => p ? { ...p, original_language: e.target.value } : p)}>
+                        {langs.length ? langs.map(l => <option key={l.code} value={l.code}>{l.name}</option>) : <option value="fr">Français</option>}
+                      </Select>
+                    </label>
+                    <label>Âge
+                      <Select value={ageRating} onChange={e => setAgeRating(e.target.value)}>
+                        {AGES.map(a => <option key={a} value={a}>{a}</option>)}
+                      </Select>
+                    </label>
+                  </div>
+                  <div className="inline">
+                    <label>Réalisation / Chaîne
+                      <input className="field" value={preview.director} onChange={e => setPreview(p => p ? { ...p, director: e.target.value } : p)} />
+                    </label>
+                    <label>Statut à la création
+                      <Select value={initStatus} onChange={e => setInitStatus(e.target.value === 'published' ? 'published' : 'draft')}>
+                        <option value="draft">Brouillon (recommandé avant ajout vidéo)</option>
+                        <option value="published">Publié dans le catalogue</option>
+                      </Select>
+                    </label>
+                  </div>
+                </div>
+              </div>
+
+              <label>Synopsis
+                <textarea className="field" rows={3} value={preview.synopsis_long} onChange={e => setPreview(p => p ? { ...p, synopsis_long: e.target.value, synopsis_short: e.target.value.slice(0, 175) } : p)} />
+              </label>
+
+              {genres.length > 0 && (
+                <div>
+                  <small className="mu" style={{ display: 'block', marginBottom: 6 }}>Genres Kora</small>
+                  <div className="chips">
+                    {genres.map(g => (
+                      <button
+                        type="button"
+                        key={g.id}
+                        className={'chip' + (selGenres.includes(g.id) ? ' on' : '')}
+                        onClick={() => setSelGenres(s => s.includes(g.id) ? s.filter(x => x !== g.id) : [...s, g.id])}
+                      >
+                        {g.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {preview.episodes.length > 0 && (
+                <div className="panel" style={{ margin: 0, padding: 14 }}>
+                  <div className="panel-head">
+                    <div>
+                      <strong>Épisodes / Vidéos détectés ({selectedCount} / {preview.episodes.length} sélectionnés)</strong>
+                      <p className="mu" style={{ fontSize: '0.84rem' }}>Choisissez comment organiser ces vidéos dans votre catalogue.</p>
+                    </div>
+                    <div className="btns flush">
+                      <button type="button" className="btn" onClick={() => setPreview(p => p ? { ...p, episodes: p.episodes.map(e => ({ ...e, selected: true })) } : p)}>Tout cocher</button>
+                      <button type="button" className="btn" onClick={() => setPreview(p => p ? { ...p, episodes: p.episodes.map(e => ({ ...e, selected: false })) } : p)}>Tout décocher</button>
+                    </div>
+                  </div>
+
+                  <div className="inline" style={{ marginTop: 10 }}>
+                    <label>Mode d’importation
+                      <Select value={importMode} onChange={e => setImportMode(e.target.value === 'separate_items' ? 'separate_items' : 'single_title')}>
+                        <option value="single_title">Créer une Série (avec épisodes numérotés)</option>
+                        <option value="separate_items">Créer une fiche séparée par vidéo (courts-métrages)</option>
+                      </Select>
+                    </label>
+                  </div>
+
+                  <div className="import-ep-list">
+                    {preview.episodes.map((ep, idx) => (
+                      <div key={`${ep.videoId}-${idx}`} className="import-ep-row">
+                        <input
+                          type="checkbox"
+                          checked={ep.selected}
+                          onChange={e => setPreview(p => p ? { ...p, episodes: p.episodes.map((x, i) => i === idx ? { ...x, selected: e.target.checked } : x) } : p)}
+                          aria-label={`Sélectionner ${ep.title}`}
+                        />
+                        <span className="pill-accent">S{ep.season}·E{ep.number}</span>
+                        <input
+                          className="field"
+                          value={ep.title}
+                          onChange={e => setPreview(p => p ? { ...p, episodes: p.episodes.map((x, i) => i === idx ? { ...x, title: e.target.value } : x) } : p)}
+                          aria-label={`Titre épisode ${idx + 1}`}
+                        />
+                        <input
+                          className="field narrow"
+                          type="number"
+                          min={1}
+                          max={300}
+                          value={ep.duration_min}
+                          onChange={e => setPreview(p => p ? { ...p, episodes: p.episodes.map((x, i) => i === idx ? { ...x, duration_min: Number(e.target.value) || 15 } : x) } : p)}
+                          aria-label={`Durée épisode ${idx + 1} en minutes`}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="btns">
+                <button type="button" className="btn p" disabled={ytBusy} onClick={commitImport}>
+                  <Icon n="check" s={17} />
+                  {ytBusy ? 'Importation en cours…' : 'Importer sur Kora'}
+                </button>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {subTab === 'cc' && (
+        <section className="panel form" style={{ maxWidth: 'none' }}>
+          <div>
+            <h2>Catalogue Libre de droits (CC-BY & Domaine public)</h2>
+            <p className="mu">
+              Enrichissez Kora dès le lancement avec des films, courts-métrages et documentaires libres de droits, avec crédit créateur automatique et lecture directe dans le lecteur cinéma Kora lorsque le flux est disponible.
+            </p>
+          </div>
+
+          <div className="inline">
+            <label>Source du catalogue
+              <Select value={ccSource} onChange={e => {
+                const s = e.target.value === 'youtube_cc' ? 'youtube_cc' : 'archive'
+                setCcSource(s)
+                runCcSearch(s, ccPreset, ccQuery)
+              }}>
+                <option value="archive">Films & Courts libres avec lecture immédiate</option>
+                <option value="youtube_cc">Courts-métrages & Documentaires YouTube (Licence CC-BY)</option>
+              </Select>
+            </label>
+            <label>Pays attribué sur Kora
+              <Select value={ccCountry} onChange={e => setCcCountry(e.target.value)}>
+                {['Afrique', ...COUNTRIES].map(c => <option key={c} value={c}>{c}</option>)}
+              </Select>
+            </label>
+            <label>Format
+              <Select value={ccType} onChange={e => setCcType(e.target.value)}>
+                <option value="auto">Automatique (selon durée)</option>
+                <option value="short">Court-métrage</option>
+                <option value="doc">Documentaire</option>
+                <option value="film">Film</option>
+              </Select>
+            </label>
+            <label>Statut à l’import
+              <Select value={ccStatus} onChange={e => setCcStatus(e.target.value === 'draft' ? 'draft' : 'published')}>
+                <option value="published">Publier directement</option>
+                <option value="draft">Enregistrer en brouillon</option>
+              </Select>
+            </label>
+          </div>
+
+          <div className="chips" role="group" aria-label="Thématiques catalogue libre">
+            {([
+              ['africa', 'Cinéma & Afrique'],
+              ['docs', 'Documentaires'],
+              ['shorts', 'Courts-métrages & Animation'],
+              ['classics', 'Classiques libres']
+            ] as const).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                className={'chip' + (ccPreset === k && !ccQuery.trim() ? ' on' : '')}
+                onClick={() => { setCcPreset(k); setCcQuery(''); runCcSearch(ccSource, k, '') }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <form className="inline" onSubmit={e => { e.preventDefault(); runCcSearch(ccSource, ccPreset, ccQuery) }}>
+            <label style={{ flex: 3, minWidth: 240 }}>Recherche par mot-clé
+              <input className="field" value={ccQuery} onChange={e => setCcQuery(e.target.value)} placeholder="Ex. Bamako, Afrique, conte, documentaire, animation…" />
+            </label>
+            <button type="submit" className="btn p" disabled={ccLoading}>
+              <Icon n="search" s={17} />
+              {ccLoading ? 'Recherche…' : 'Rechercher'}
+            </button>
+          </form>
+
+          {ccErr && <p className="err-msg" role="alert">{ccErr}</p>}
+
+          {ccLoading ? (
+            <p className="mu">Recherche des œuvres libres de droits en cours…</p>
+          ) : ccItems.length === 0 ? (
+            <p className="mu">Aucun résultat trouvé pour cette recherche. Essayez un autre mot-clé ou une thématique ci-dessus.</p>
+          ) : (
+            <div className="cc-grid">
+              {ccItems.map(item => {
+                const key = `${item.source}:${item.externalId}`
+                const isBusy = Boolean(importingIds[key])
+                const done = importedMap[key]
+                return (
+                  <article key={key} className="cc-card">
+                    <div className="cc-thumb">
+                      <img src={item.poster_url} alt={item.title} loading="lazy" />
+                      <span className="cc-thumb-badge">
+                        {item.playableImmediately ? 'Lecture immédiate incluse' : 'Fiche + Affiche'}
+                      </span>
+                    </div>
+                    <div className="cc-body">
+                      <h3>{item.title}</h3>
+                      <div className="cc-meta">
+                        <span>{item.director}</span>
+                        <span>· {item.year}</span>
+                        <span>· {item.duration_min} min</span>
+                      </div>
+                      <span className="pill-spec" style={{ alignSelf: 'flex-start' }}>{item.licenseLabel}</span>
+                      <p className="cc-syn">{item.synopsis}</p>
+                      <button
+                        type="button"
+                        className={'btn ' + (done ? '' : 'p')}
+                        disabled={isBusy || Boolean(done)}
+                        onClick={() => importCcItem(item)}
+                      >
+                        <Icon n={done ? 'check' : 'plus'} s={16} />
+                        {done ? '✓ Ajouté au catalogue' : isBusy ? 'Importation…' : 'Importer dans Kora'}
+                      </button>
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   )
 }

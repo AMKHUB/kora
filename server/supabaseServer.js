@@ -436,6 +436,8 @@ export function validateUploadMeta(bucket, fileName, mimeType, sizeBytes, { useR
   return { ok: false, error: 'Espace de stockage inconnu.' }
 }
 
+const TRUSTED_IMPORT_IMAGE_HOSTS = new Set(['i.ytimg.com', 'img.youtube.com'])
+
 export function isSafeMediaUrl(raw, { strictSupabaseOnly = false } = {}) {
   const s = String(raw || '').trim()
   if (!s) return true
@@ -443,6 +445,10 @@ export function isSafeMediaUrl(raw, { strictSupabaseOnly = false } = {}) {
     const u = new URL(s)
     if (u.protocol !== 'https:') return false
     if (strictSupabaseOnly) {
+      const host = u.hostname.toLowerCase()
+      if (TRUSTED_IMPORT_IMAGE_HOSTS.has(host) || /^([a-z0-9-]+\.)?archive\.org$/i.test(host)) {
+        return true
+      }
       const cfg = getSupabaseConfig()
       if (!cfg.url) return false
       const sbOrigin = new URL(cfg.url).origin

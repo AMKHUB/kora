@@ -14,7 +14,13 @@ import {
   validateUploadMeta
 } from '../server/supabaseServer.js'
 import { createR2UploadUrl, getR2Config, isR2Configured } from '../server/r2Storage.js'
-import { ensureSaspayConfig } from '../server/saspay.js'
+import ligdicashService from '../server/ligdicash.js'
+import {
+  fetchYoutubeImportPreview,
+  mirrorExternalImageToSupabase,
+  resolveInternetArchiveStream,
+  searchCreativeCommonsCatalog
+} from '../server/catalogImporter.js'
 
 const UUID_RE = /^[0-9a-f-]{36}$/i
 const VALID_ROLES = new Set(['user', 'moderator', 'admin'])
@@ -64,7 +70,7 @@ export default async function handler(req, res) {
       if (stats.error) return safeError(res, 400, 'Impossible de charger les statistiques.', stats.error)
       const r2 = getR2Config()
       const r2Active = r2.configured || Boolean(ps?.r2Enabled)
-      const sp = await ensureSaspayConfig()
+      const lc = await ligdicashService.ensureConfig()
       return sendJson(res, 200, {
         stats: stats.data,
         logs: logs.data || [],
@@ -75,10 +81,9 @@ export default async function handler(req, res) {
           bucket: r2.bucket,
           maxVideoMb: r2Active ? 5120 : 50
         },
-        saspayStatus: {
-          configured: sp.configured,
-          webhookConfigured: sp.webhookConfigured,
-          mode: sp.mode
+        paymentStatus: {
+          configured: lc.configured,
+          mode: lc.mode
         }
       })
     }
@@ -128,6 +133,19 @@ export default async function handler(req, res) {
         .maybeSingle()
       if (error) return safeError(res, 400, 'Impossible de charger la fiche.', error)
       return sendJson(res, 200, { genres: g.data || [], langs: l.data || [], title: t })
+    }
+
+    if (action === 'cc-search') {
+      if (!enforceRateLimit(req, res, 'admin_cc_search', 30, 60_000, uid)) return
+      const source = q.get('source') === 'youtube_cc' ? 'youtube_cc' : 'archive'
+      const preset = q.get('preset') || 'africa'
+      const query = q.get('q') || ''
+      try {
+        const items = await searchCreativeCommonsCatalog({ query, source, preset })
+        return sendJson(res, 200, { items })
+      } catch (e) {
+        return sendJson(res, 400, { error: e?.message || 'Recherche temporairement indisponible.' })
+      }
     }
 
     return sendJson(res, 400, { error: 'Action inconnue.' })
@@ -385,6 +403,277 @@ export default async function handler(req, res) {
     })
     if (error) return safeError(res, 400, 'Impossible d’enregistrer la vidéo.', error)
     return sendJson(res, 200, { ok: true })
+  }
+
+  if (action === 'import-preview') {
+    const rawUrl = String(body.url || '').trim()
+    if (!rawUrl) return sendJson(res, 400, { error: 'Collez un lien YouTube (vidéo, playlist ou chaîne).' })
+    try {
+      const preview = await fetchYoutubeImportPreview(rawUrl)
+      return sendJson(res, 200, { preview })
+    } catch (e) {
+      return sendJson(res, 400, { error: e?.message || 'Impossible d’analyser ce lien YouTube.' })
+    }
+  }
+
+  if (action === 'import-commit') {
+    const mode = body.mode === 'separate_items' ? 'separate_items' : 'single_title'
+    const requestedStatus = body.status === 'published' ? 'published' : 'draft'
+    const item = body.item && typeof body.item === 'object' ? body.item : {}
+    const selectedEps = Array.isArray(body.selectedEpisodes) ? body.selectedEpisodes.slice(0, 60) : []
+    const country = String(body.country || item.country || 'Mali').trim().slice(0, 60) || 'Mali'
+    const origLang = String(body.original_language || item.original_language || 'fr').trim().slice(0, 8) || 'fr'
+    const ageRating = ['Tous', '7+', '12+', '16+', '18+'].includes(body.age_rating) ? body.age_rating : 'Tous'
+    const genreIds = Array.isArray(body.genres) ? body.genres.map(Number).filter(n => Number.isInteger(n) && n > 0).slice(0, 15) : []
+    const dirIds = await peopleIds(db, names(item.director))
+
+    if (mode === 'separate_items') {
+      if (!selectedEps.length) return sendJson(res, 400, { error: 'Sélectionnez au moins une vidéo à importer.' })
+      const batch = selectedEps.slice(0, 25)
+      const baseType = ['film', 'doc', 'short'].includes(item.type) ? item.type : 'short'
+      const createdIds = []
+
+      for (const ep of batch) {
+        const epTitle = String(ep.title || '').trim().slice(0, 160)
+        if (!epTitle) continue
+        const rawThumb = String(ep.thumbnail_url || item.poster_url || '').trim()
+        const mirroredPoster = rawThumb ? await mirrorExternalImageToSupabase(db, rawThumb, 'imports') : ''
+        const finalStatus = requestedStatus === 'published' && mirroredPoster ? 'published' : 'draft'
+        const synLong = String(ep.synopsis || item.synopsis_long || `Œuvre réalisée par ${item.director || 'un créateur partenaire'}.`).trim().slice(0, 4000)
+        const synShort = synLong.replace(/\s+/g, ' ').slice(0, 175)
+
+        const ins = await db.from('titles').insert({
+          title: epTitle,
+          type: baseType,
+          year: item.year ? Math.max(1900, Math.min(2100, Number(item.year))) : new Date().getFullYear(),
+          duration_min: Math.max(1, Math.min(600, Number(ep.duration_min) || 15)),
+          country,
+          original_language: origLang,
+          age_rating: ageRating,
+          synopsis_short: synShort,
+          synopsis_long: synLong,
+          status: finalStatus,
+          is_new: true,
+          poster_url: mirroredPoster || null,
+          backdrop_url: mirroredPoster || null,
+          updated_at: new Date().toISOString()
+        }).select('id').single()
+
+        if (ins.data?.id) {
+          const tid = ins.data.id
+          createdIds.push(tid)
+          if (genreIds.length) await db.from('title_genres').insert(genreIds.map(genre_id => ({ title_id: tid, genre_id })))
+          if (dirIds.length) await db.from('title_people').insert(dirIds.map(person_id => ({ title_id: tid, person_id, role: 'director', position: 0 })))
+          await db.from('title_languages').insert({ title_id: tid, language_code: origLang, kind: 'audio' })
+        }
+      }
+
+      if (!createdIds.length) return sendJson(res, 400, { error: 'Aucune fiche n’a pu être créée.' })
+      await logAudit(db, uid, `import_express_batch:${createdIds.length}`, 'titles', createdIds[0])
+      return sendJson(res, 200, { createdCount: createdIds.length, ids: createdIds })
+    }
+
+    const title = String(item.title || '').trim().slice(0, 160)
+    if (!title) return sendJson(res, 400, { error: 'Le titre est obligatoire.' })
+    const posterRaw = String(item.poster_url || '').trim()
+    const backdropRaw = String(item.backdrop_url || '').trim()
+    const mirroredPoster = posterRaw ? await mirrorExternalImageToSupabase(db, posterRaw, 'imports') : ''
+    const mirroredBackdrop = backdropRaw
+      ? (backdropRaw === posterRaw ? mirroredPoster : await mirrorExternalImageToSupabase(db, backdropRaw, 'imports'))
+      : mirroredPoster
+
+    const finalType = ['series', 'film', 'doc', 'short'].includes(item.type) ? item.type : (selectedEps.length > 1 ? 'series' : 'short')
+    const finalStatus = requestedStatus === 'published' && mirroredPoster ? 'published' : 'draft'
+    const synLong = String(item.synopsis_long || '').trim().slice(0, 4000)
+    const synShort = (String(item.synopsis_short || '').trim() || synLong).slice(0, 180)
+
+    const ins = await db.from('titles').insert({
+      title,
+      type: finalType,
+      year: item.year ? Math.max(1900, Math.min(2100, Number(item.year))) : new Date().getFullYear(),
+      duration_min: Math.max(1, Math.min(600, Number(item.duration_min) || 20)),
+      country,
+      original_language: origLang,
+      age_rating: ageRating,
+      synopsis_short: synShort,
+      synopsis_long: synLong,
+      status: finalStatus,
+      is_new: true,
+      poster_url: mirroredPoster || null,
+      backdrop_url: mirroredBackdrop || null,
+      updated_at: new Date().toISOString()
+    }).select('id').single()
+    if (ins.error) return safeError(res, 400, 'Impossible d’enregistrer cette œuvre importée.', ins.error)
+
+    const tid = ins.data.id
+    if (genreIds.length) await db.from('title_genres').insert(genreIds.map(genre_id => ({ title_id: tid, genre_id })))
+    if (dirIds.length) await db.from('title_people').insert(dirIds.map(person_id => ({ title_id: tid, person_id, role: 'director', position: 0 })))
+    await db.from('title_languages').insert({ title_id: tid, language_code: origLang, kind: 'audio' })
+
+    let episodesCount = 0
+    if (finalType === 'series' && selectedEps.length > 0) {
+      const seasonNums = [...new Set(selectedEps.map(e => Math.max(1, Math.min(99, Number(e.season) || 1))))].sort((a, b) => a - b)
+      const sMap = new Map()
+      for (const sn of seasonNums) {
+        const sIns = await db.from('seasons').insert({ title_id: tid, number: sn }).select('id,number').single()
+        if (sIns.data?.id) sMap.set(sn, sIns.data.id)
+      }
+      const usedPerSeason = new Map()
+      for (const ep of selectedEps) {
+        const sn = Math.max(1, Math.min(99, Number(ep.season) || 1))
+        const sid = sMap.get(sn)
+        if (!sid) continue
+        const used = usedPerSeason.get(sn) || new Set()
+        let epNumber = Math.max(1, Number(ep.number) || 1)
+        while (used.has(epNumber)) epNumber++
+        used.add(epNumber)
+        usedPerSeason.set(sn, used)
+
+        const epIns = await db.from('episodes').insert({
+          season_id: sid,
+          number: epNumber,
+          title: String(ep.title || `Épisode ${epNumber}`).trim().slice(0, 120),
+          synopsis: String(ep.synopsis || '').trim().slice(0, 1000) || null,
+          duration_min: Math.max(1, Math.min(300, Number(ep.duration_min) || 20)),
+          intro_end_sec: 0
+        }).select('id').single()
+        if (epIns.data?.id) episodesCount++
+      }
+    }
+
+    await logAudit(db, uid, `import_express:${finalType}:eps=${episodesCount}`, 'titles', tid)
+    return sendJson(res, 200, { createdCount: 1, id: tid, episodesCount })
+  }
+
+  if (action === 'cc-import') {
+    const source = body.source === 'youtube_cc' ? 'youtube_cc' : 'archive'
+    const externalId = String(body.externalId || '').trim()
+    if (!externalId) return sendJson(res, 400, { error: 'Identifiant de l’œuvre manquant.' })
+
+    const country = String(body.country || 'Afrique').trim().slice(0, 60) || 'Afrique'
+    const reqType = String(body.type || 'auto').trim()
+    const requestedStatus = body.status === 'draft' ? 'draft' : 'published'
+
+    if (source === 'archive') {
+      let resolved
+      try {
+        resolved = await resolveInternetArchiveStream(externalId)
+      } catch (e) {
+        return sendJson(res, 400, { error: e?.message || 'Impossible de récupérer le flux vidéo de cette œuvre.' })
+      }
+
+      const rawMetaTitle = Array.isArray(resolved.metadata?.title) ? resolved.metadata.title[0] : resolved.metadata?.title
+      const rawMetaCreator = Array.isArray(resolved.metadata?.creator) ? resolved.metadata.creator.join(', ') : resolved.metadata?.creator
+      const title = String(body.title || rawMetaTitle || externalId).trim().slice(0, 160)
+      const director = String(body.director || rawMetaCreator || 'Domaine public / Libre').trim().slice(0, 120)
+      const durationMin = Math.max(1, Math.min(600, Number(resolved.duration_min || body.duration_min) || 25))
+      const year = Math.max(1900, Math.min(2100, Number(body.year) || new Date().getFullYear()))
+      const licenseText = String(body.licenseLabel || 'Licence libre vérifiée').trim()
+      const baseSyn = String(body.synopsis || `Film en licence libre (${licenseText}).`).trim().slice(0, 3600)
+      const synLong = `${baseSyn}\n\nCrédit & Licence : ${director} (${licenseText}).`.slice(0, 4000)
+      const synShort = baseSyn.replace(/\s+/g, ' ').slice(0, 175)
+
+      const posterUrl = await mirrorExternalImageToSupabase(db, String(body.poster_url || `https://archive.org/services/img/${encodeURIComponent(externalId)}`), 'cc')
+      const playable = Boolean(resolved.streamUrl)
+      const inferredType = ['series', 'film', 'doc', 'short'].includes(reqType)
+        ? reqType
+        : (/documentaire|documentary|history/i.test(`${title} ${baseSyn}`) ? 'doc' : durationMin <= 30 ? 'short' : 'film')
+      const finalStatus = playable && requestedStatus === 'published' && posterUrl ? 'published' : 'draft'
+
+      const ins = await db.from('titles').insert({
+        title,
+        type: inferredType,
+        year,
+        duration_min: durationMin,
+        country,
+        original_language: 'fr',
+        age_rating: 'Tous',
+        synopsis_short: synShort,
+        synopsis_long: synLong,
+        status: finalStatus,
+        is_new: true,
+        poster_url: posterUrl || null,
+        backdrop_url: posterUrl || null,
+        updated_at: new Date().toISOString()
+      }).select('id').single()
+      if (ins.error) return safeError(res, 400, 'Impossible d’importer cette œuvre libre.', ins.error)
+
+      const tid = ins.data.id
+      const dirIds = await peopleIds(db, names(director))
+      if (dirIds.length) await db.from('title_people').insert(dirIds.map(person_id => ({ title_id: tid, person_id, role: 'director', position: 0 })))
+      await db.from('title_languages').insert({ title_id: tid, language_code: 'fr', kind: 'audio' })
+
+      if (playable && resolved.streamUrl) {
+        const vidIns = await db.from('video_assets').insert({
+          title_id: tid,
+          hls_url: resolved.streamUrl,
+          size_bytes: resolved.sizeBytes || 0,
+          mime: 'video/mp4',
+          status: 'ready'
+        })
+        if (vidIns.error) {
+          console.error('[cc-import video_assets]', vidIns.error.message)
+        }
+      }
+
+      await logAudit(db, uid, `cc_import_archive:${playable ? 'playable' : 'draft'}`, 'titles', tid)
+      return sendJson(res, 200, { ok: true, id: tid, playable, status: finalStatus })
+    }
+
+    if (!/^[A-Za-z0-9_-]{11}$/.test(externalId)) {
+      return sendJson(res, 400, { error: 'Identifiant vidéo CC-BY invalide.' })
+    }
+
+    let preview = null
+    try {
+      preview = await fetchYoutubeImportPreview(`https://www.youtube.com/watch?v=${externalId}`)
+    } catch { /* fallback champs fournis */ }
+
+    const title = String(preview?.title || body.title || '').trim().slice(0, 160)
+    if (!title) return sendJson(res, 400, { error: 'Titre manquant.' })
+    const director = String(preview?.director || body.director || 'Créateur CC-BY').trim().slice(0, 120)
+    const durationMin = Math.max(1, Math.min(600, Number(preview?.duration_min || body.duration_min) || 12))
+    const year = Math.max(1900, Math.min(2100, Number(preview?.year || body.year) || new Date().getFullYear()))
+    const licenseText = String(body.licenseLabel || 'Creative Commons CC-BY').trim()
+    const baseSyn = String(preview?.synopsis_long || body.synopsis || `Œuvre sous licence ${licenseText} par ${director}.`).trim().slice(0, 3600)
+    const synLong = `${baseSyn}\n\nCrédit & Licence : ${director} (${licenseText}).`.slice(0, 4000)
+    const synShort = (preview?.synopsis_short || baseSyn).replace(/\s+/g, ' ').slice(0, 175)
+
+    const posterRaw = String(preview?.poster_url || body.poster_url || `https://i.ytimg.com/vi/${externalId}/hqdefault.jpg`).trim()
+    const backdropRaw = String(preview?.backdrop_url || posterRaw).trim()
+    const posterUrl = await mirrorExternalImageToSupabase(db, posterRaw, 'cc')
+    const backdropUrl = backdropRaw === posterRaw ? posterUrl : await mirrorExternalImageToSupabase(db, backdropRaw, 'cc')
+
+    const inferredType = ['series', 'film', 'doc', 'short'].includes(reqType)
+      ? reqType
+      : (preview?.type || (durationMin <= 30 ? 'short' : 'film'))
+    const finalStatus = requestedStatus === 'published' && posterUrl ? 'published' : 'draft'
+
+    const ins = await db.from('titles').insert({
+      title,
+      type: inferredType,
+      year,
+      duration_min: durationMin,
+      country,
+      original_language: 'fr',
+      age_rating: 'Tous',
+      synopsis_short: synShort,
+      synopsis_long: synLong,
+      status: finalStatus,
+      is_new: true,
+      poster_url: posterUrl || null,
+      backdrop_url: backdropUrl || null,
+      updated_at: new Date().toISOString()
+    }).select('id').single()
+    if (ins.error) return safeError(res, 400, 'Impossible d’importer cette œuvre CC-BY.', ins.error)
+
+    const tid = ins.data.id
+    const dirIds = await peopleIds(db, names(director))
+    if (dirIds.length) await db.from('title_people').insert(dirIds.map(person_id => ({ title_id: tid, person_id, role: 'director', position: 0 })))
+    await db.from('title_languages').insert({ title_id: tid, language_code: 'fr', kind: 'audio' })
+
+    await logAudit(db, uid, `cc_import_youtube:${finalStatus}`, 'titles', tid)
+    return sendJson(res, 200, { ok: true, id: tid, playable: false, status: finalStatus })
   }
 
   return sendJson(res, 400, { error: 'Action inconnue.' })

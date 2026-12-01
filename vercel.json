@@ -2,7 +2,7 @@
   "framework": "vite",
   "outputDirectory": "dist",
   "rewrites": [
-    { "source": "/api/webhooks/saspay", "destination": "/api/checkout?action=webhook" },
+    { "source": "/api/webhooks/ligdicash", "destination": "/api/checkout?action=callback" },
     { "source": "/studio", "destination": "/studio.html" },
     { "source": "/studio/", "destination": "/studio.html" }
   ],
