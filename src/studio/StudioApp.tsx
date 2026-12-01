@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { apiGet, apiPost, authErrorMessage, AuthUser, consumeAuthRedirectTokens, uploadFileToSignedUrl } from '../api'
 import { GoogleAuthButton } from '../auth'
 import { LIGDICASH_COUNTRIES } from '../billing'
+import { isVideoFile, matchFilesToEpisodes, probeVideoDurationMin } from '../episodeMatcher'
 import { Icon, MaintenancePage, Select } from '../ui'
 
 function KoraStudioIcon({ size = 34 }: { size?: number }) {
@@ -918,10 +919,69 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   const [ytImportBusy, setYtImportBusy] = useState(false)
   const [ytImportMsg, setYtImportMsg] = useState('')
   const [ytImportErr, setYtImportErr] = useState('')
+  const [batchSummary, setBatchSummary] = useState('')
+
+  const handleBatchEpisodeFiles = (fileList: FileList | File[] | null | undefined) => {
+    const incoming = Array.from(fileList || []).filter(isVideoFile)
+    if (!incoming.length) return
+
+    const unassigned = episodes.filter(e => !e.file && !e.hasUploadedVideo)
+    const pool = unassigned.length > 0 ? unassigned : episodes
+    const assignments = matchFilesToEpisodes(
+      incoming,
+      pool.map(e => ({ idKey: e.localId, season: e.season, number: e.number, title: e.title })),
+      { allowCreateExtra: true }
+    )
+
+    const assignedMap = new Map<string, File>()
+    const extraDrafts: EpisodeDraft[] = []
+    const durationTargets: { idKey: string; file: File }[] = []
+
+    assignments.forEach((a, idx) => {
+      if (a.targetIdKey) {
+        assignedMap.set(a.targetIdKey, a.file)
+        durationTargets.push({ idKey: a.targetIdKey, file: a.file })
+      } else {
+        const newId = `ep-batch-${Date.now()}-${idx}`
+        extraDrafts.push({
+          localId: newId,
+          season: a.inferredSeason,
+          number: a.inferredNumber,
+          title: a.inferredTitle,
+          synopsis: '',
+          duration_min: +dur || 20,
+          intro_end_sec: 0,
+          file: a.file,
+          videoPreviewUrl: URL.createObjectURL(a.file)
+        })
+        durationTargets.push({ idKey: newId, file: a.file })
+      }
+    })
+
+    setType('series')
+    setEpisodes(prev => {
+      const updated = prev.map(ep => {
+        const f = assignedMap.get(ep.localId)
+        return f ? { ...ep, file: f, videoPreviewUrl: URL.createObjectURL(f) } : ep
+      })
+      return [...updated, ...extraDrafts].sort((a, b) => (a.season - b.season) || (a.number - b.number))
+    })
+
+    const count = assignments.length
+    setBatchSummary(`✓ ${count} vidéo${count > 1 ? 's' : ''} triée${count > 1 ? 's' : ''} et associée${count > 1 ? 's' : ''} automatiquement aux épisodes.`)
+
+    // Détection automatique de la durée réelle de chaque fichier vidéo
+    durationTargets.forEach(({ idKey, file }) => {
+      probeVideoDurationMin(file).then(mins => {
+        if (!mins) return
+        setEpisodes(list => list.map(ep => ep.localId === idKey ? { ...ep, duration_min: mins } : ep))
+      })
+    })
+  }
 
   const runYoutubePrefill = async () => {
     if (!ytImportUrl.trim()) return
-    setYtImportBusy(true); setYtImportErr(''); setYtImportMsg('')
+    setYtImportBusy(true); setYtImportErr(''); setYtImportMsg(''); setBatchSummary('')
     const r = await apiPost<{ preview: any; error?: string }>('/api/studio?action=import-youtube-preview', { url: ytImportUrl.trim() })
     setYtImportBusy(false)
     if (!r.ok || !r.data.preview) {
@@ -939,7 +999,8 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
     if (p.director) setDirector(p.director)
     if (p.poster_url) { setPosterFile(null); setPosterUrl(p.poster_url) }
     if (p.backdrop_url) { setBackdropFile(null); setBackdropUrl(p.backdrop_url) }
-    if (Array.isArray(p.episodes) && p.episodes.length > 0) {
+    const epsCount = Array.isArray(p.episodes) ? p.episodes.length : 0
+    if (epsCount > 0) {
       setEpisodes(p.episodes.map((ep: any, idx: number) => ({
         localId: `ep-imp-${Date.now()}-${idx}`,
         season: Number(ep.season) || 1,
@@ -949,8 +1010,10 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         duration_min: Number(ep.duration_min) || 20,
         intro_end_sec: 0
       })))
+      setYtImportMsg(`Fiche, couverture et ${epsCount} épisode${epsCount > 1 ? 's' : ''} pré-remplis ! Déposez toutes vos vidéos ci-dessous : le tri est automatique.`)
+    } else {
+      setYtImportMsg('Fiche et couverture pré-remplies ! Joignez votre vidéo ci-dessous ou passez à la publication.')
     }
-    setYtImportMsg('Fiche, couverture et détails pré-remplis ! Vérifiez les informations puis ajoutez vos fichiers vidéo à l’étape 3.')
   }
 
   const handleCoverFile = async (file: File | undefined, kind: 'poster' | 'backdrop') => {
@@ -1174,6 +1237,80 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
                   </div>
                   {ytImportMsg && <p className="status-box" role="status">{ytImportMsg}</p>}
                   {ytImportErr && <p className="err-msg" role="alert">{ytImportErr}</p>}
+
+                  {(ytImportMsg || (type === 'series' && episodes.length > 1)) && (
+                    type === 'series' ? (
+                      <div className="form" style={{ marginTop: 6 }}>
+                        <div
+                          className={'dropzone compact' + (dragOver === 'batch-step1' ? ' drag' : '')}
+                          onDragOver={e => { e.preventDefault(); setDragOver('batch-step1') }}
+                          onDragLeave={() => setDragOver(null)}
+                          onDrop={e => { e.preventDefault(); setDragOver(null); handleBatchEpisodeFiles(e.dataTransfer.files) }}
+                        >
+                          <input
+                            type="file"
+                            multiple
+                            accept="video/mp4,video/webm,video/quicktime"
+                            onChange={e => { handleBatchEpisodeFiles(e.target.files); e.target.value = '' }}
+                            aria-label="Téléverser tous les épisodes d’un coup"
+                          />
+                          <div className="drop-icon"><Icon n="upload" s={22} /></div>
+                          <strong>Téléversement groupé de tous les épisodes (tri automatique)</strong>
+                          <span className="mu">Sélectionnez ou glissez tous vos fichiers MP4/WebM/MOV d’un coup : Kora les trie et les relie à chaque épisode.</span>
+                        </div>
+
+                        {batchSummary && <p className="status-box" role="status">{batchSummary}</p>}
+
+                        {episodes.some(e => e.file) && (
+                          <>
+                            <div className="batch-match-list">
+                              {episodes.map(ep => (
+                                <div key={ep.localId} className="batch-match-row">
+                                  <div className="batch-match-title">
+                                    <span className="pill-accent">S{ep.season}·E{ep.number}</span>
+                                    <span>{ep.title}</span>
+                                  </div>
+                                  {ep.file ? (
+                                    <span className="pill-ok">✓ {ep.file.name} ({Math.max(1, Math.round(ep.file.size / 1048576))} Mo)</span>
+                                  ) : (
+                                    <span className="mu">En attente</span>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                            <div className="btns flush">
+                              <button type="button" className="btn p" onClick={() => { setStatusMsg(''); setStep(4) }}>
+                                Aller directement publier (Étape 4) →
+                              </button>
+                              <button type="button" className="btn" onClick={() => { setStatusMsg(''); setStep(3) }}>
+                                Ajuster les épisodes (Étape 3)
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    ) : (
+                      <div className="form" style={{ marginTop: 6 }}>
+                        <div
+                          className={'dropzone compact' + (dragOver === 'main-step1' ? ' drag' : '')}
+                          onDragOver={e => { e.preventDefault(); setDragOver('main-step1') }}
+                          onDragLeave={() => setDragOver(null)}
+                          onDrop={e => { e.preventDefault(); setDragOver(null); handleMainVideo(e.dataTransfer.files?.[0]) }}
+                        >
+                          <input type="file" accept="video/mp4,video/webm,video/quicktime" onChange={e => handleMainVideo(e.target.files?.[0])} aria-label="Téléverser la vidéo principale" />
+                          <strong>{mainVideoFile ? `✓ ${mainVideoFile.name}` : 'Joindre directement le fichier vidéo (facultatif ici)'}</strong>
+                          <span className="mu">MP4, WebM ou MOV</span>
+                        </div>
+                        {mainVideoFile && (
+                          <div className="btns flush">
+                            <button type="button" className="btn p" onClick={() => { setStatusMsg(''); setStep(4) }}>
+                              Aller directement publier (Étape 4) →
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )
+                  )}
                 </div>
               )}
 
@@ -1273,7 +1410,25 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
                     <button type="button" className="btn" onClick={addNewSeason}><Icon n="plus" s={16} />+ Nouvelle saison</button>
                   </div>
                 </div>
-                <p className="mu">Importez la vidéo et le synopsis de chaque épisode de votre série.</p>
+                <p className="mu">Déposez tous vos épisodes d’un coup ci-dessous pour les trier automatiquement, ou ajustez chaque épisode un par un.</p>
+                <div
+                  className={'dropzone compact' + (dragOver === 'batch-step3' ? ' drag' : '')}
+                  onDragOver={e => { e.preventDefault(); setDragOver('batch-step3') }}
+                  onDragLeave={() => setDragOver(null)}
+                  onDrop={e => { e.preventDefault(); setDragOver(null); handleBatchEpisodeFiles(e.dataTransfer.files) }}
+                >
+                  <input
+                    type="file"
+                    multiple
+                    accept="video/mp4,video/webm,video/quicktime"
+                    onChange={e => { handleBatchEpisodeFiles(e.target.files); e.target.value = '' }}
+                    aria-label="Déposer tous les épisodes d’un coup"
+                  />
+                  <div className="drop-icon"><Icon n="upload" s={22} /></div>
+                  <strong>Déposer tous les épisodes d’un coup (tri automatique)</strong>
+                  <span className="mu">Sélectionnez tous vos fichiers MP4/WebM/MOV en une seule fois — triés automatiquement par numéro, titre ou ordre naturel</span>
+                </div>
+                {batchSummary && <p className="status-box" role="status">{batchSummary}</p>}
                 {episodes.map(ep => (
                   <div key={ep.localId} className="ep-studio-item">
                     <div className="ep-studio-head">

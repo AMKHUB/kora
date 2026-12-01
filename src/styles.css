@@ -2068,7 +2068,7 @@ tbody tr:hover { background: rgba(242, 195, 52, 0.04); }
 }
 .import-ep-row {
   display: grid;
-  grid-template-columns: auto auto 1fr 96px;
+  grid-template-columns: auto auto 1fr 90px auto;
   gap: 10px;
   align-items: center;
   padding: 10px 12px;
@@ -2076,10 +2076,52 @@ tbody tr:hover { background: rgba(242, 195, 52, 0.04); }
   background: var(--bg);
   border: 1px solid var(--line);
 }
-@media (max-width: 640px) {
+@media (max-width: 780px) {
   .import-ep-row {
     grid-template-columns: auto 1fr;
   }
+}
+.batch-dropzone {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 6px;
+  padding: 20px 16px;
+  border-radius: var(--rad-card);
+  border: 1.5px dashed rgba(242, 195, 52, 0.45);
+  background: rgba(242, 195, 52, 0.04);
+  cursor: pointer;
+  margin-top: 10px;
+  transition: border-color 180ms var(--ease), background 180ms var(--ease);
+}
+.batch-dropzone:hover, .batch-dropzone.drag {
+  border-color: var(--primary);
+  background: rgba(242, 195, 52, 0.1);
+}
+.batch-dropzone input[type='file'] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.batch-match-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 99px;
+  background: rgba(47, 158, 60, 0.16);
+  border: 1px solid rgba(47, 158, 60, 0.45);
+  color: #8ce99a;
+  font-size: 0.78rem;
+  font-weight: 600;
+  max-width: 210px;
+}
+.batch-match-pill > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .cc-grid {
   display: grid;

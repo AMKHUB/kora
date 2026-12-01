@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiGet, apiPost, uploadFileToSignedUrl } from './api'
 import { useApp } from './store'
+import { isVideoFile, matchFilesToEpisodes, probeVideoDurationMin } from './episodeMatcher'
 import { Icon, Select } from './ui'
 
 const num = (n: unknown) => Number(n || 0).toLocaleString('fr-FR')
@@ -1168,6 +1169,7 @@ type ImportedEpisodeDraft = {
   duration_min: number
   thumbnail_url: string
   selected: boolean
+  file?: File
 }
 
 type ImportedPreview = {
@@ -1201,7 +1203,11 @@ function CatalogImporter() {
   const [genres, setGenres] = useState<any[]>([])
   const [langs, setLangs] = useState<any[]>([])
   const [selGenres, setSelGenres] = useState<number[]>([])
-  const [commitResult, setCommitResult] = useState<{ count: number; status: string } | null>(null)
+  const [commitResult, setCommitResult] = useState<{ count: number; status: string; uploadedVideos?: number } | null>(null)
+  const [singleVideoFile, setSingleVideoFile] = useState<File | null>(null)
+  const [batchDrag, setBatchDrag] = useState(false)
+  const [batchMatchMsg, setBatchMatchMsg] = useState('')
+  const [uploadProgressText, setUploadProgressText] = useState('')
 
   // État Explorateur Catalogue Libre (CC-BY & Domaine public)
   const [ccSource, setCcSource] = useState<'archive' | 'youtube_cc'>('archive')
@@ -1252,7 +1258,7 @@ function CatalogImporter() {
   const analyzeUrl = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!ytUrl.trim()) return
-    setYtBusy(true); setYtErr(''); setCommitResult(null)
+    setYtBusy(true); setYtErr(''); setCommitResult(null); setSingleVideoFile(null); setBatchMatchMsg(''); setUploadProgressText('')
     const r = await apiPost<{ preview: any; error?: string }>('/api/admin?action=import-preview', { url: ytUrl.trim() })
     setYtBusy(false)
     if (!r.ok || !r.data.preview) {
@@ -1268,28 +1274,155 @@ function CatalogImporter() {
     setInitStatus('draft')
   }
 
+  const handleAdminBatchFiles = (fileList: FileList | File[] | null | undefined) => {
+    if (!preview || !preview.episodes.length) return
+    const incoming = Array.from(fileList || []).filter(isVideoFile)
+    if (!incoming.length) return
+
+    const unassigned = preview.episodes.map((ep, idx) => ({ ep, idx })).filter(x => x.ep.selected && !x.ep.file)
+    const pool = unassigned.length ? unassigned : preview.episodes.map((ep, idx) => ({ ep, idx })).filter(x => x.ep.selected)
+    if (!pool.length) return
+
+    const assignments = matchFilesToEpisodes(
+      incoming,
+      pool.map(x => ({ idKey: String(x.idx), season: x.ep.season, number: x.ep.number, title: x.ep.title })),
+      { allowCreateExtra: false }
+    )
+
+    const matchedByIdx = new Map<number, File>()
+    assignments.forEach(a => {
+      if (a.targetIdKey !== null) {
+        matchedByIdx.set(Number(a.targetIdKey), a.file)
+      }
+    })
+    if (!matchedByIdx.size) return
+
+    setPreview(prev => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        episodes: prev.episodes.map((ep, idx) => {
+          const f = matchedByIdx.get(idx)
+          return f ? { ...ep, file: f } : ep
+        })
+      }
+    })
+    setInitStatus('published')
+    setBatchMatchMsg(`✓ ${matchedByIdx.size} vidéo${matchedByIdx.size > 1 ? 's' : ''} triée${matchedByIdx.size > 1 ? 's' : ''} et associée${matchedByIdx.size > 1 ? 's' : ''} automatiquement aux épisodes.`)
+
+    matchedByIdx.forEach((file, idx) => {
+      probeVideoDurationMin(file).then(mins => {
+        if (!mins) return
+        setPreview(prev => prev ? {
+          ...prev,
+          episodes: prev.episodes.map((ep, i) => i === idx ? { ...ep, duration_min: mins } : ep)
+        } : prev)
+      })
+    })
+  }
+
   const commitImport = async () => {
     if (!preview) return
-    setYtBusy(true); setYtErr(''); setCommitResult(null)
+    setYtBusy(true); setYtErr(''); setCommitResult(null); setUploadProgressText('')
     const selectedEpisodes = preview.episodes.filter(e => e.selected)
-    const r = await apiPost<{ createdCount: number; error?: string }>('/api/admin?action=import-commit', {
-      mode: preview.episodes.length ? importMode : 'single_title',
+    const modeToUse = preview.episodes.length ? importMode : 'single_title'
+    const r = await apiPost<{
+      createdCount: number
+      id?: number
+      createdEpisodes?: { sourceIndex: number; episodeId: number; season: number; number: number }[]
+      createdItems?: { sourceIndex: number; titleId: number }[]
+      error?: string
+    }>('/api/admin?action=import-commit', {
+      mode: modeToUse,
       status: initStatus,
       country: preview.country,
       original_language: preview.original_language,
       age_rating: ageRating,
       genres: selGenres,
       item: preview,
-      selectedEpisodes
+      selectedEpisodes: selectedEpisodes.map(({ file: _f, ...rest }) => rest)
     })
-    setYtBusy(false)
+
     if (!r.ok) {
+      setYtBusy(false)
       setYtErr(r.data.error || 'Impossible de finaliser l’import.')
       return
     }
+
+    const uploads: { file: File; folderId: number; titleId?: number; episodeId?: number; label: string }[] = []
+    if (preview.episodes.length === 0 && singleVideoFile && r.data.id) {
+      uploads.push({ file: singleVideoFile, folderId: r.data.id, titleId: r.data.id, label: preview.title })
+    } else if (modeToUse === 'separate_items' && Array.isArray(r.data.createdItems)) {
+      for (const ci of r.data.createdItems) {
+        const ep = selectedEpisodes[ci.sourceIndex]
+        if (ep?.file && ci.titleId) {
+          uploads.push({ file: ep.file, folderId: ci.titleId, titleId: ci.titleId, label: ep.title })
+        }
+      }
+    } else if (r.data.id && Array.isArray(r.data.createdEpisodes)) {
+      for (const ce of r.data.createdEpisodes) {
+        const ep = selectedEpisodes[ce.sourceIndex]
+        if (ep?.file && ce.episodeId) {
+          uploads.push({
+            file: ep.file,
+            folderId: r.data.id,
+            episodeId: ce.episodeId,
+            label: `S${ce.season}·E${ce.number}`
+          })
+        }
+      }
+    }
+
+    let uploadedVideos = 0
+    for (let i = 0; i < uploads.length; i++) {
+      const u = uploads[i]
+      setUploadProgressText(`Envoi vidéo ${i + 1} / ${uploads.length} (${u.label})…`)
+      const sign = await apiPost<{ signedUrl: string; path: string; error?: string }>('/api/admin?action=sign-upload', {
+        bucket: 'videos',
+        folder: String(u.folderId),
+        kind: u.episodeId ? `ep-${u.episodeId}` : 'video',
+        fileName: u.file.name,
+        mime: u.file.type,
+        sizeBytes: u.file.size
+      })
+      if (!sign.ok || !sign.data.signedUrl) {
+        setYtBusy(false)
+        setUploadProgressText('')
+        setYtErr(sign.data.error || `Échec lors de la préparation de l’envoi pour ${u.label}.`)
+        return
+      }
+      const up = await uploadFileToSignedUrl(sign.data.signedUrl, u.file)
+      if (!up.ok) {
+        setYtBusy(false)
+        setUploadProgressText('')
+        setYtErr(up.error || `Échec du téléversement pour ${u.label}.`)
+        return
+      }
+      const reg = await apiPost<{ ok?: boolean; error?: string }>('/api/admin?action=register-video', {
+        ...(u.titleId ? { title_id: u.titleId } : { episode_id: u.episodeId }),
+        storage_path: sign.data.path,
+        size_bytes: u.file.size,
+        mime: u.file.type || 'video/mp4'
+      })
+      if (!reg.ok) {
+        setYtBusy(false)
+        setUploadProgressText('')
+        setYtErr(reg.data.error || `Impossible d’associer la vidéo pour ${u.label}.`)
+        return
+      }
+      uploadedVideos++
+    }
+
+    setUploadProgressText('')
+    setYtBusy(false)
     const count = r.data.createdCount || 1
-    setCommitResult({ count, status: initStatus })
-    toast(`${count} fiche${count > 1 ? 's' : ''} importée${count > 1 ? 's' : ''} dans Kora !`, 'ok')
+    setCommitResult({ count, status: initStatus, uploadedVideos })
+    toast(
+      uploadedVideos > 0
+        ? `${count} fiche${count > 1 ? 's' : ''} et ${uploadedVideos} vidéo${uploadedVideos > 1 ? 's' : ''} importée${uploadedVideos > 1 ? 's' : ''} !`
+        : `${count} fiche${count > 1 ? 's' : ''} importée${count > 1 ? 's' : ''} dans Kora !`,
+      'ok'
+    )
     reloadCatalog()
   }
 
@@ -1369,6 +1502,7 @@ function CatalogImporter() {
             <div className="status-box" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
               <span>
                 <strong>{commitResult.count} œuvre{commitResult.count > 1 ? 's' : ''} importée{commitResult.count > 1 ? 's' : ''}</strong>{' '}
+                {commitResult.uploadedVideos ? `· ${commitResult.uploadedVideos} vidéo${commitResult.uploadedVideos > 1 ? 's' : ''} prête${commitResult.uploadedVideos > 1 ? 's' : ''} en lecture ` : ''}
                 ({commitResult.status === 'published' ? 'publiée(s) dans le catalogue' : 'enregistrée(s) en brouillon privé'}).
               </span>
               <a className="btn p" href="#/admin?t=titles">Voir dans Métadonnées catalogue →</a>
@@ -1443,12 +1577,36 @@ function CatalogImporter() {
                 </div>
               )}
 
-              {preview.episodes.length > 0 && (
+              {preview.episodes.length === 0 ? (
+                <div
+                  className={'batch-dropzone' + (batchDrag ? ' drag' : '')}
+                  onDragOver={e => { e.preventDefault(); setBatchDrag(true) }}
+                  onDragLeave={() => setBatchDrag(false)}
+                  onDrop={e => {
+                    e.preventDefault(); setBatchDrag(false)
+                    const f = e.dataTransfer.files?.[0]
+                    if (f && isVideoFile(f)) { setSingleVideoFile(f); setInitStatus('published') }
+                  }}
+                >
+                  <input
+                    type="file"
+                    accept="video/mp4,video/webm,video/quicktime"
+                    onChange={e => {
+                      const f = e.target.files?.[0]
+                      if (f) { setSingleVideoFile(f); setInitStatus('published') }
+                    }}
+                    aria-label="Joindre le fichier vidéo"
+                  />
+                  <Icon n="upload" s={22} />
+                  <strong>{singleVideoFile ? `✓ ${singleVideoFile.name} (${Math.max(1, Math.round(singleVideoFile.size / 1048576))} Mo)` : 'Joindre directement le fichier vidéo (facultatif)'}</strong>
+                  <span className="mu">Glissez votre fichier MP4, WebM ou MOV pour le publier en même temps que la fiche</span>
+                </div>
+              ) : (
                 <div className="panel" style={{ margin: 0, padding: 14 }}>
                   <div className="panel-head">
                     <div>
                       <strong>Épisodes / Vidéos détectés ({selectedCount} / {preview.episodes.length} sélectionnés)</strong>
-                      <p className="mu" style={{ fontSize: '0.84rem' }}>Choisissez comment organiser ces vidéos dans votre catalogue.</p>
+                      <p className="mu" style={{ fontSize: '0.84rem' }}>Déposez toutes vos vidéos d’un coup : le système les trie et les associe automatiquement.</p>
                     </div>
                     <div className="btns flush">
                       <button type="button" className="btn" onClick={() => setPreview(p => p ? { ...p, episodes: p.episodes.map(e => ({ ...e, selected: true })) } : p)}>Tout cocher</button>
@@ -1464,6 +1622,26 @@ function CatalogImporter() {
                       </Select>
                     </label>
                   </div>
+
+                  <div
+                    className={'batch-dropzone' + (batchDrag ? ' drag' : '')}
+                    onDragOver={e => { e.preventDefault(); setBatchDrag(true) }}
+                    onDragLeave={() => setBatchDrag(false)}
+                    onDrop={e => { e.preventDefault(); setBatchDrag(false); handleAdminBatchFiles(e.dataTransfer.files) }}
+                  >
+                    <input
+                      type="file"
+                      multiple
+                      accept="video/mp4,video/webm,video/quicktime"
+                      onChange={e => { handleAdminBatchFiles(e.target.files); e.target.value = '' }}
+                      aria-label="Joindre toutes les vidéos des épisodes d’un coup"
+                    />
+                    <Icon n="upload" s={22} />
+                    <strong>Joindre toutes les vidéos des épisodes d’un coup (tri automatique)</strong>
+                    <span className="mu">Sélectionnez ou déposez tous vos MP4/WebM/MOV ensemble — associés automatiquement à chaque épisode</span>
+                  </div>
+
+                  {batchMatchMsg && <p className="status-box" role="status" style={{ marginTop: 10 }}>{batchMatchMsg}</p>}
 
                   <div className="import-ep-list">
                     {preview.episodes.map((ep, idx) => (
@@ -1490,16 +1668,46 @@ function CatalogImporter() {
                           onChange={e => setPreview(p => p ? { ...p, episodes: p.episodes.map((x, i) => i === idx ? { ...x, duration_min: Number(e.target.value) || 15 } : x) } : p)}
                           aria-label={`Durée épisode ${idx + 1} en minutes`}
                         />
+                        {ep.file ? (
+                          <span className="batch-match-pill">
+                            <span>✓ {ep.file.name}</span>
+                            <button
+                              type="button"
+                              className="lnk"
+                              aria-label={`Retirer ${ep.file.name}`}
+                              onClick={() => setPreview(p => p ? { ...p, episodes: p.episodes.map((x, i) => i === idx ? { ...x, file: undefined } : x) } : p)}
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ) : (
+                          <label className="btn" style={{ minHeight: 36, padding: '6px 10px', fontSize: '0.8rem', cursor: 'pointer' }}>
+                            + Vidéo
+                            <input
+                              type="file"
+                              accept="video/mp4,video/webm,video/quicktime"
+                              style={{ display: 'none' }}
+                              onChange={e => {
+                                const f = e.target.files?.[0]
+                                if (!f) return
+                                setPreview(p => p ? { ...p, episodes: p.episodes.map((x, i) => i === idx ? { ...x, file: f } : x) } : p)
+                                setInitStatus('published')
+                              }}
+                            />
+                          </label>
+                        )}
                       </div>
                     ))}
                   </div>
                 </div>
               )}
 
+              {uploadProgressText && <p className="status-box" role="status">{uploadProgressText}</p>}
+
               <div className="btns">
                 <button type="button" className="btn p" disabled={ytBusy} onClick={commitImport}>
                   <Icon n="check" s={17} />
-                  {ytBusy ? 'Importation en cours…' : 'Importer sur Kora'}
+                  {ytBusy ? (uploadProgressText || 'Importation en cours…') : 'Importer sur Kora'}
                 </button>
               </div>
             </div>

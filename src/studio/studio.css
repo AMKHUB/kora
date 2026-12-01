@@ -876,3 +876,36 @@ th { color: var(--st-muted); font-size: 0.74rem; text-transform: uppercase; lett
     display: none;
   }
 }
+
+.batch-match-list {
+  display: grid;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px 4px;
+  margin-top: 8px;
+}
+.batch-match-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--st-surface);
+  border: 1px solid var(--st-border);
+  font-size: 0.84rem;
+}
+.batch-match-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.batch-match-title span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

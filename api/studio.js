@@ -125,7 +125,7 @@ export default async function handler(req, res) {
   }
 
   if (action === 'sign-upload') {
-    if (!enforceRateLimit(req, res, 'studio_upload', 30, 15 * 60_000, uid)) return
+    if (!enforceRateLimit(req, res, 'studio_upload', 150, 15 * 60_000, uid)) return
     const bucket = body.bucket === 'videos' ? 'videos' : 'posters'
     const ps = bucket === 'videos' && !isR2Configured() ? await getPlatformSettings() : null
     const useR2 = bucket === 'videos' && (isR2Configured() || Boolean(ps?.r2Enabled))

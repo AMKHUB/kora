@@ -153,7 +153,7 @@ export default async function handler(req, res) {
 
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'Méthode non autorisée.' })
   if (!assertCsrf(req, res)) return
-  if (!enforceRateLimit(req, res, 'admin_write', 60, 5 * 60_000, uid)) return
+  if (!enforceRateLimit(req, res, 'admin_write', 180, 5 * 60_000, uid)) return
 
   let body
   try { body = await readJsonBody(req) } catch (e) { return safeError(res, e.status || 400, 'Requête invalide.', e) }
@@ -432,8 +432,10 @@ export default async function handler(req, res) {
       const batch = selectedEps.slice(0, 25)
       const baseType = ['film', 'doc', 'short'].includes(item.type) ? item.type : 'short'
       const createdIds = []
+      const createdItems = []
 
-      for (const ep of batch) {
+      for (let i = 0; i < batch.length; i++) {
+        const ep = batch[i]
         const epTitle = String(ep.title || '').trim().slice(0, 160)
         if (!epTitle) continue
         const rawThumb = String(ep.thumbnail_url || item.poster_url || '').trim()
@@ -462,6 +464,7 @@ export default async function handler(req, res) {
         if (ins.data?.id) {
           const tid = ins.data.id
           createdIds.push(tid)
+          createdItems.push({ sourceIndex: i, titleId: tid })
           if (genreIds.length) await db.from('title_genres').insert(genreIds.map(genre_id => ({ title_id: tid, genre_id })))
           if (dirIds.length) await db.from('title_people').insert(dirIds.map(person_id => ({ title_id: tid, person_id, role: 'director', position: 0 })))
           await db.from('title_languages').insert({ title_id: tid, language_code: origLang, kind: 'audio' })
@@ -470,7 +473,7 @@ export default async function handler(req, res) {
 
       if (!createdIds.length) return sendJson(res, 400, { error: 'Aucune fiche n’a pu être créée.' })
       await logAudit(db, uid, `import_express_batch:${createdIds.length}`, 'titles', createdIds[0])
-      return sendJson(res, 200, { createdCount: createdIds.length, ids: createdIds })
+      return sendJson(res, 200, { createdCount: createdIds.length, ids: createdIds, createdItems })
     }
 
     const title = String(item.title || '').trim().slice(0, 160)
@@ -511,6 +514,7 @@ export default async function handler(req, res) {
     await db.from('title_languages').insert({ title_id: tid, language_code: origLang, kind: 'audio' })
 
     let episodesCount = 0
+    const createdEpisodes = []
     if (finalType === 'series' && selectedEps.length > 0) {
       const seasonNums = [...new Set(selectedEps.map(e => Math.max(1, Math.min(99, Number(e.season) || 1))))].sort((a, b) => a - b)
       const sMap = new Map()
@@ -519,7 +523,8 @@ export default async function handler(req, res) {
         if (sIns.data?.id) sMap.set(sn, sIns.data.id)
       }
       const usedPerSeason = new Map()
-      for (const ep of selectedEps) {
+      for (let i = 0; i < selectedEps.length; i++) {
+        const ep = selectedEps[i]
         const sn = Math.max(1, Math.min(99, Number(ep.season) || 1))
         const sid = sMap.get(sn)
         if (!sid) continue
@@ -537,12 +542,15 @@ export default async function handler(req, res) {
           duration_min: Math.max(1, Math.min(300, Number(ep.duration_min) || 20)),
           intro_end_sec: 0
         }).select('id').single()
-        if (epIns.data?.id) episodesCount++
+        if (epIns.data?.id) {
+          episodesCount++
+          createdEpisodes.push({ sourceIndex: i, episodeId: epIns.data.id, season: sn, number: epNumber })
+        }
       }
     }
 
     await logAudit(db, uid, `import_express:${finalType}:eps=${episodesCount}`, 'titles', tid)
-    return sendJson(res, 200, { createdCount: 1, id: tid, episodesCount })
+    return sendJson(res, 200, { createdCount: 1, id: tid, episodesCount, createdEpisodes })
   }
 
   if (action === 'cc-import') {
