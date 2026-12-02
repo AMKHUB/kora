@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, useCallback, ReactNode } from 'react'
 import { apiGet, apiPost, AuthUser, consumeAuthRedirectTokens } from './api'
 import { processPaymentCheckout } from './billing'
+import { getStoredItemSnapshots, subscribeOfflineChanges } from './offline'
 
 export type SessionState = { user: AuthUser }
 
@@ -123,6 +124,27 @@ export type State = {
 
 const KEY = 'kora-state-v3'
 const DEVICE_KEY = 'kora-device-id'
+const OFFLINE_CAT_KEY = 'kora-offline-catalog-v1'
+const OFFLINE_SESSION_KEY = 'kora-offline-session-v1'
+const PENDING_PROGRESS_KEY = 'kora-pending-progress-v1'
+
+type PendingProgressItem = {
+  profileId: string
+  titleId: number
+  positionSec: number
+}
+
+function queuePendingProgress(entry: PendingProgressItem) {
+  try {
+    const raw = localStorage.getItem(PENDING_PROGRESS_KEY)
+    const list: PendingProgressItem[] = raw ? JSON.parse(raw) : []
+    const filtered = (Array.isArray(list) ? list : []).filter(
+      x => !(x.profileId === entry.profileId && x.titleId === entry.titleId)
+    )
+    filtered.push(entry)
+    localStorage.setItem(PENDING_PROGRESS_KEY, JSON.stringify(filtered.slice(-50)))
+  } catch { /* ignoré */ }
+}
 
 export const AVATARS = [
   { id: 'gold', label: 'Or Kora', bg: '#2C2410', fg: '#F2C334', ring: '#F2C334' },
@@ -272,9 +294,33 @@ async function loadCatalog(): Promise<Catalog> {
   const res = await apiGet<Catalog>('/api/catalog')
   if (res.ok && Array.isArray(res.data?.items)) {
     const items = res.data.items.filter((i: any) => typeof i.poster === 'string' && i.poster.trim().length > 0)
-    return { ...res.data, items }
+    const payload: Catalog = { ...res.data, items }
+    try {
+      localStorage.setItem(OFFLINE_CAT_KEY, JSON.stringify(payload))
+    } catch { /* quota ignoré */ }
+    return payload
   }
-  return { items: [], hero: 0, heroes: [], rows: {} }
+
+  let cached: Catalog = { items: [], hero: 0, heroes: [], rows: {} }
+  try {
+    const raw = localStorage.getItem(OFFLINE_CAT_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed?.items)) cached = parsed
+    }
+  } catch { /* ignoré */ }
+
+  const snapshots = await getStoredItemSnapshots().catch(() => [] as Item[])
+  if (snapshots.length) {
+    const map = new Map<number, Item>()
+    for (const i of cached.items) map.set(i.id, i)
+    for (const snap of snapshots) {
+      const prev = map.get(snap.id)
+      map.set(snap.id, prev ? { ...prev, poster: snap.poster || prev.poster } : snap)
+    }
+    cached = { ...cached, items: Array.from(map.values()) }
+  }
+  return cached
 }
 
 type Ctx = {
@@ -284,6 +330,7 @@ type Ctx = {
   items: Item[]
   byId: (id: number) => Item | undefined
   session: SessionState | null
+  isOnline: boolean
   authReady: boolean
   authConfigured: boolean
   billingSimulation: boolean
@@ -328,7 +375,9 @@ export const useApp = () => useContext(C)
 export function Provider({ children }: { children: ReactNode }) {
   const [st, setSt] = useState<State>(loadPrefs)
   const [cat, setCat] = useState<Catalog | null>(null)
+  const [offlineSnapshots, setOfflineSnapshots] = useState<Item[]>([])
   const [session, setSession] = useState<SessionState | null>(null)
+  const [isOnline, setIsOnline] = useState(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false))
   const [authReady, setAuthReady] = useState(false)
   const [authConfigured, setAuthConfigured] = useState(true)
   const [billingSimulation, setBillingSimulation] = useState(true)
@@ -383,6 +432,14 @@ export function Provider({ children }: { children: ReactNode }) {
 
   useEffect(() => { reloadCatalog() }, [reloadCatalog])
 
+  useEffect(() => {
+    const syncSnapshots = () => {
+      getStoredItemSnapshots(session?.user.id).then(setOfflineSnapshots).catch(() => {})
+    }
+    syncSnapshots()
+    return subscribeOfflineChanges(syncSnapshots)
+  }, [session?.user.id])
+
   const refreshSession = useCallback(async () => {
     const r = await apiGet<{
       configured: boolean
@@ -397,14 +454,95 @@ export function Provider({ children }: { children: ReactNode }) {
       setBillingSimulation(r.data.billingMode !== 'live')
       setMaintenanceMode(!!r.data.maintenanceMode)
       if (r.data.maintenanceMessage) setMaintenanceMessage(r.data.maintenanceMessage)
-      setSession(r.data.user ? { user: r.data.user } : null)
-      setRole(r.data.role || 'user')
+      if (r.data.user) {
+        setSession({ user: r.data.user })
+        setRole(r.data.role || 'user')
+      } else {
+        setSession(null)
+        setRole('user')
+        try { localStorage.removeItem(OFFLINE_SESSION_KEY) } catch { /* ignoré */ }
+      }
+    } else if (r.status === 0) {
+      // Mode hors ligne (avion ou coupure réseau) : restaurer la session locale vérifiée (< 30 jours)
+      try {
+        const raw = localStorage.getItem(OFFLINE_SESSION_KEY)
+        if (raw) {
+          const saved = JSON.parse(raw)
+          if (saved?.user?.id && Date.now() - Number(saved.savedAt || 0) < 30 * 86_400_000) {
+            setSession({ user: saved.user })
+            setRole(saved.role || 'user')
+            if (typeof saved.billingSimulation === 'boolean') setBillingSimulation(saved.billingSimulation)
+            setSt(s => ({
+              ...s,
+              plan: saved.plan || s.plan,
+              billing: saved.billing || s.billing,
+              cancelAtPeriodEnd: Boolean(saved.cancelAtPeriodEnd),
+              periodEnd: saved.periodEnd || s.periodEnd,
+              profiles: Array.isArray(saved.profiles) && saved.profiles.length ? saved.profiles : s.profiles,
+              cur: saved.cur || s.cur,
+              accountName: saved.accountName ?? s.accountName,
+              accountCountry: saved.accountCountry || s.accountCountry
+            }))
+            setAuthReady(true)
+            return
+          }
+        }
+      } catch { /* ignoré */ }
+      setSession(null)
+      setRole('user')
     } else {
       setSession(null)
       setRole('user')
     }
     setAuthReady(true)
   }, [])
+
+  useEffect(() => {
+    const onOnline = () => {
+      setIsOnline(true)
+      refreshSession()
+      reloadCatalog()
+    }
+    const onOffline = () => setIsOnline(false)
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
+  }, [refreshSession, reloadCatalog])
+
+  useEffect(() => {
+    if (!session?.user?.id) return
+    try {
+      localStorage.setItem(OFFLINE_SESSION_KEY, JSON.stringify({
+        user: session.user,
+        role,
+        billingSimulation,
+        plan: st.plan,
+        billing: st.billing,
+        cancelAtPeriodEnd: st.cancelAtPeriodEnd,
+        periodEnd: st.periodEnd,
+        profiles: st.profiles,
+        cur: st.cur,
+        accountName: st.accountName,
+        accountCountry: st.accountCountry,
+        savedAt: Date.now()
+      }))
+    } catch { /* ignoré */ }
+  }, [
+    session?.user,
+    role,
+    billingSimulation,
+    st.plan,
+    st.billing,
+    st.cancelAtPeriodEnd,
+    st.periodEnd,
+    st.profiles,
+    st.cur,
+    st.accountName,
+    st.accountCountry
+  ])
 
   const updatePlatformSettings = useCallback(async (patch: { billingSimulation?: boolean; maintenanceMode?: boolean; maintenanceMessage?: string }) => {
     const r = await apiPost<{ platformSettings?: { billingSimulation: boolean; maintenanceMode: boolean; maintenanceMessage: string } }>('/api/admin?action=platform-settings', patch)
@@ -517,9 +655,41 @@ export function Provider({ children }: { children: ReactNode }) {
   const rid = session && /^[0-9a-f-]{36}$/i.test(profile.id) ? profile.id : ''
   const upd = (f: (p: Profile) => Profile) =>
     setSt(s => ({ ...s, profiles: s.profiles.map(p => p.id === s.cur ? f(p) : p) }))
-  const items = (cat?.items || []).filter(i => !session || !profile.kid || i.age === 'Tous' || i.age === '7+')
+
+  const mergedCatalogItems = (() => {
+    const base = cat?.items || []
+    if (!offlineSnapshots.length) return base
+    const map = new Map<number, Item>()
+    for (const item of base) map.set(item.id, item)
+    for (const snap of offlineSnapshots) {
+      const existing = map.get(snap.id)
+      if (!existing) map.set(snap.id, snap)
+      else if (!isOnline && snap.poster?.startsWith('data:')) map.set(snap.id, { ...existing, poster: snap.poster })
+    }
+    return Array.from(map.values())
+  })()
+
+  const items = mergedCatalogItems.filter(i => !session || !profile.kid || i.age === 'Tous' || i.age === '7+')
   const isPremium = !!session && (st.plan === 'premium' || st.plan === 'family')
   const unreadCount = session ? st.notifications.filter(n => !n.read).length : 0
+
+  // Synchroniser automatiquement les progressions enregistrées hors ligne dès le retour du réseau
+  useEffect(() => {
+    if (!isOnline || !session) return
+    let raw: string | null = null
+    try { raw = localStorage.getItem(PENDING_PROGRESS_KEY) } catch { /* ignoré */ }
+    if (!raw) return
+    let pending: PendingProgressItem[] = []
+    try { pending = JSON.parse(raw) } catch { return }
+    if (!Array.isArray(pending) || !pending.length) return
+    try { localStorage.removeItem(PENDING_PROGRESS_KEY) } catch { /* ignoré */ }
+    ;(async () => {
+      for (const p of pending) {
+        const res = await apiPost('/api/me?action=progress', p)
+        if (!res.ok && res.status === 0) queuePendingProgress(p)
+      }
+    })()
+  }, [isOnline, session?.user.id])
 
   const v: Ctx = {
     st,
@@ -528,6 +698,7 @@ export function Provider({ children }: { children: ReactNode }) {
     items,
     byId: id => items.find(i => i.id === id),
     session,
+    isOnline,
     authReady,
     authConfigured,
     billingSimulation,
@@ -545,6 +716,7 @@ export function Provider({ children }: { children: ReactNode }) {
     reloadCatalog,
     signOut: async () => {
       await apiPost('/api/auth?action=logout')
+      try { localStorage.removeItem(OFFLINE_SESSION_KEY) } catch { /* ignoré */ }
       setSession(null)
       setRole('user')
       setSt(s0 => ({ ...init, theme: s0.theme }))
@@ -566,7 +738,15 @@ export function Provider({ children }: { children: ReactNode }) {
         hist: { ...p.hist, [id]: sec },
         ...(season && episode ? { epHist: { ...p.epHist, [`${id}:${season}:${episode}`]: sec } } : {})
       }))
-      if (rid) apiPost('/api/me?action=progress', { profileId: rid, titleId: id, positionSec: sec })
+      if (rid) {
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          queuePendingProgress({ profileId: rid, titleId: id, positionSec: sec })
+        } else {
+          apiPost('/api/me?action=progress', { profileId: rid, titleId: id, positionSec: sec }).then(r => {
+            if (!r.ok && r.status === 0) queuePendingProgress({ profileId: rid, titleId: id, positionSec: sec })
+          })
+        }
+      }
     },
     removeHistory: id => {
       if (!requireAuth('modifier votre historique')) return

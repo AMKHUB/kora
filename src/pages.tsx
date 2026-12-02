@@ -9,6 +9,15 @@ import {
   requestLigdicashWalletOtp,
   verifyPaymentTransaction
 } from './billing'
+import {
+  buildDownloadKey,
+  cancelOfflineDownload,
+  clearAllOfflineDownloads,
+  formatBytesMo,
+  removeOfflineDownload,
+  startOfflineDownload,
+  useOfflineDownloads
+} from './offline'
 
 const norm = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
 const hay = (i: Item) => norm([i.title, i.director, i.country, i.type, i.synopsis, ...i.cast, ...i.langs, ...i.genres].join(' '))
@@ -36,6 +45,101 @@ export function ListBtn({ id }: { id: number }) {
     <button type="button" className={'btn' + (on ? ' active-btn' : '')} onClick={() => toggleList(id)}>
       <Icon n={on ? 'check' : 'plus'} s={18} />
       {on ? 'Dans ma liste' : 'Ma liste'}
+    </button>
+  )
+}
+
+export function DownloadButton({
+  item,
+  seasonNum,
+  episodeNum,
+  episodeId,
+  episodeTitle,
+  compact
+}: {
+  item: Item
+  seasonNum?: number
+  episodeNum?: number
+  episodeId?: number
+  episodeTitle?: string
+  compact?: boolean
+}) {
+  const { session, isPremium, role, st, toast, requireAuth } = useApp()
+  const { records, jobs } = useOfflineDownloads(session?.user.id)
+  const dlKey = buildDownloadKey(item.id, seasonNum, episodeNum)
+  const job = jobs.find(j => j.downloadKey === dlKey)
+  const saved = records.find(r => r.downloadKey === dlKey)
+  const iconSize = compact ? 15 : 18
+
+  if (job) {
+    return (
+      <button
+        type="button"
+        className={'btn dl-btn busy' + (compact ? ' compact' : '')}
+        onClick={() => {
+          cancelOfflineDownload(dlKey)
+          toast('Téléchargement annulé.', 'info')
+        }}
+        title="Cliquer pour annuler le téléchargement"
+      >
+        <Icon n="close" s={iconSize} />
+        {compact
+          ? `${job.pct} %`
+          : job.status === 'preparing'
+            ? 'Préparation…'
+            : `Téléchargement · ${job.pct} %`}
+      </button>
+    )
+  }
+
+  if (saved) {
+    return (
+      <button
+        type="button"
+        className={'btn dl-btn saved' + (compact ? ' compact' : '')}
+        onClick={() => { location.hash = '#/ma-liste?tab=downloads' }}
+        title="Enregistré dans l’application Kora — Voir mes téléchargements"
+      >
+        <Icon n="check" s={iconSize} />
+        {compact ? 'Hors ligne' : `Hors ligne (${formatBytesMo(saved.sizeBytes)})`}
+      </button>
+    )
+  }
+
+  const handleDownload = async () => {
+    if (!requireAuth('télécharger un titre hors connexion')) return
+    if (!isPremium && role !== 'admin') {
+      toast('Le téléchargement hors connexion est inclus dans Kora Premium et Famille.', 'info')
+      location.hash = '#/abonnement'
+      return
+    }
+    const label = episodeNum ? `${item.title} · Ép. ${episodeNum}` : item.title
+    toast(`Téléchargement de « ${label} » lancé…`, 'info')
+    const res = await startOfflineDownload({
+      accountId: session!.user.id,
+      item,
+      seasonNum,
+      episodeNum,
+      episodeId,
+      episodeTitle,
+      periodEnd: st.periodEnd
+    })
+    if (res.ok) {
+      toast(`« ${label} » est prêt pour la lecture hors connexion.`, 'ok')
+    } else if (res.error && res.error !== 'cancelled') {
+      toast(res.error, 'err')
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      className={'btn dl-btn' + (compact ? ' compact' : '')}
+      onClick={handleDownload}
+      title={episodeNum ? `Télécharger l’épisode ${episodeNum} pour regarder sans connexion` : 'Télécharger pour regarder sans connexion'}
+    >
+      <Icon n="down" s={iconSize} />
+      {compact ? 'Télécharger' : episodeNum ? `Télécharger Ép. ${episodeNum}` : 'Télécharger'}
     </button>
   )
 }
@@ -557,16 +661,25 @@ export function Search({
 }
 
 /* ============================================================================
-   MA LISTE — Favoris, En cours, Mes notes
+   MA LISTE — Favoris, En cours, Coups de cœur & Téléchargements hors connexion
    ============================================================================ */
-export function MyList() {
-  const { profile, byId, items } = useApp()
-  const [tab, setTab] = useState<'list' | 'cont' | 'rated'>('list')
+export function MyList({ q }: { q?: URLSearchParams }) {
+  const { profile, byId, items, session, isOnline, isPremium, role, toast } = useApp()
+  const { records, jobs, totalBytes } = useOfflineDownloads(session?.user.id)
+  const requestedTab = q?.get('tab')
+  const [tab, setTab] = useState<'list' | 'cont' | 'rated' | 'downloads'>(() =>
+    requestedTab === 'downloads' || !isOnline ? 'downloads' : 'list'
+  )
+
+  useEffect(() => {
+    if (requestedTab === 'downloads') setTab('downloads')
+  }, [requestedTab])
 
   const saved = profile.list.map(byId).filter(Boolean) as Item[]
   const cont = Object.keys(profile.hist).map(Number).filter(id => profile.hist[id] > 10).map(byId).filter(Boolean) as Item[]
   const rated = items.filter(i => profile.rate?.[i.id] === 'love' || profile.rate?.[i.id] === 'like')
   const active = tab === 'list' ? saved : tab === 'cont' ? cont : rated
+  const dlCount = records.length + jobs.length
 
   return (
     <div className="page">
@@ -575,9 +688,138 @@ export function MyList() {
         <button type="button" role="tab" aria-selected={tab === 'list'} className={'chip' + (tab === 'list' ? ' on' : '')} onClick={() => setTab('list')}>Ma liste ({saved.length})</button>
         <button type="button" role="tab" aria-selected={tab === 'cont'} className={'chip' + (tab === 'cont' ? ' on' : '')} onClick={() => setTab('cont')}>En cours ({cont.length})</button>
         <button type="button" role="tab" aria-selected={tab === 'rated'} className={'chip' + (tab === 'rated' ? ' on' : '')} onClick={() => setTab('rated')}>Coups de cœur ({rated.length})</button>
+        <button type="button" role="tab" aria-selected={tab === 'downloads'} className={'chip' + (tab === 'downloads' ? ' on' : '')} onClick={() => setTab('downloads')}>
+          Téléchargements ({dlCount})
+        </button>
       </div>
 
-      {!active.length ? (
+      {tab === 'downloads' ? (
+        <>
+          <div className="offline-summary-bar">
+            <div className="offline-summary-meta">
+              <strong>Enregistrés dans l’application Kora</strong>
+              <small className="mu">
+                {records.length} titre{records.length > 1 ? 's' : ''} prêt{records.length > 1 ? 's' : ''} hors connexion · {formatBytesMo(totalBytes)} occupés sur cet appareil
+              </small>
+            </div>
+            {records.length > 0 && session && (
+              <button
+                type="button"
+                className="btn"
+                onClick={async () => {
+                  await clearAllOfflineDownloads(session.user.id)
+                  toast('Tous les téléchargements ont été supprimés de cet appareil.', 'info')
+                }}
+              >
+                <Icon n="trash" s={16} />
+                Tout supprimer
+              </button>
+            )}
+          </div>
+
+          {!records.length && !jobs.length ? (
+            <div className="empty-box">
+              <p className="mu">
+                Aucun film ni épisode enregistré sur cet appareil. Appuyez sur « Télécharger » sur la fiche d’une œuvre pour la regarder dans les transports ou sans forfait Internet.
+              </p>
+              <a className="btn p" href={isPremium || role === 'admin' ? '#/' : '#/abonnement'}>
+                {isPremium || role === 'admin' ? 'Choisir un titre à télécharger' : 'Découvrir Kora Premium'}
+              </a>
+            </div>
+          ) : (
+            <div className="offline-list">
+              {jobs.map(job => {
+                const snapItem = byId(job.titleId)
+                return (
+                  <article key={job.downloadKey} className="offline-card">
+                    {snapItem && (
+                      <div className="offline-thumb">
+                        <Poster item={snapItem} />
+                      </div>
+                    )}
+                    <div className="offline-body">
+                      <h3>{job.title}</h3>
+                      <div className="offline-sub">
+                        {job.episodeNum && (
+                          <span>Saison {job.seasonNum || 1} · Épisode {job.episodeNum}{job.episodeTitle ? ` — ${job.episodeTitle}` : ''}</span>
+                        )}
+                        <span className="pill-accent">
+                          {job.status === 'preparing' ? 'Préparation…' : `Téléchargement · ${job.pct} %`}
+                        </span>
+                      </div>
+                      <div className="offline-prog-wrap">
+                        <div className="ep-prog"><span style={{ width: `${job.pct}%` }} /></div>
+                        <small className="mu">
+                          {formatBytesMo(job.downloadedBytes)}{job.totalBytes > 0 ? ` sur ${formatBytesMo(job.totalBytes)}` : ''}
+                        </small>
+                      </div>
+                    </div>
+                    <div className="offline-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          cancelOfflineDownload(job.downloadKey)
+                          toast('Téléchargement annulé.', 'info')
+                        }}
+                      >
+                        <Icon n="close" s={16} />
+                        Annuler
+                      </button>
+                    </div>
+                  </article>
+                )
+              })}
+
+              {records.map(rec => {
+                const playHref = rec.episodeNum
+                  ? `#/lire/${rec.titleId}?s=${rec.seasonNum || 1}&e=${rec.episodeNum}`
+                  : `#/lire/${rec.titleId}`
+                return (
+                  <article key={rec.downloadKey} className="offline-card">
+                    <a className="offline-thumb" href={`#/titre/${rec.titleId}`} aria-label={rec.title}>
+                      <Poster item={rec.itemSnapshot} />
+                    </a>
+                    <div className="offline-body">
+                      <h3>
+                        <a href={`#/titre/${rec.titleId}`}>{rec.title}</a>
+                      </h3>
+                      <div className="offline-sub">
+                        {rec.episodeNum ? (
+                          <span>Saison {rec.seasonNum || 1} · Épisode {rec.episodeNum}{rec.episodeTitle ? ` — ${rec.episodeTitle}` : ''}</span>
+                        ) : (
+                          <span>{TYPE_LABEL[rec.itemSnapshot?.type || 'film']} · {rec.itemSnapshot?.dur || 90} min</span>
+                        )}
+                        <span className="pill-ok">Hors ligne · {formatBytesMo(rec.sizeBytes)}</span>
+                      </div>
+                      <small className="mu">
+                        Lecture à 0 Mo · Disponible jusqu’au {fmtDate(new Date(rec.expiresAt).toISOString())}
+                      </small>
+                    </div>
+                    <div className="offline-actions">
+                      <a className="btn p" href={playHref}>
+                        <Icon n="play" s={16} />
+                        Lire hors ligne
+                      </a>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={async () => {
+                          await removeOfflineDownload(rec.downloadKey)
+                          toast('Téléchargement supprimé de cet appareil.', 'info')
+                        }}
+                      >
+                        <Icon n="trash" s={16} />
+                        Supprimer
+                      </button>
+                    </div>
+                  </article>
+                )
+              })}
+            </div>
+          )}
+        </>
+      ) : !active.length ? (
         <div className="empty-box">
           <p className="mu">
             {tab === 'list' ? 'Votre liste est vide. Ajoutez un film ou une série depuis sa fiche.'
@@ -677,6 +919,17 @@ export function Detail({ id }: { id: number }) {
             {!session ? 'Se connecter pour lire' : savedPos > 30 ? 'Reprendre la lecture' : 'Lire'}
           </a>
           <a className="btn" href={session ? `#/lire/${id}?t=1` : '#/connexion'}><Icon n="film" s={18} />Bande-annonce</a>
+          {it.seasons ? (
+            <DownloadButton
+              item={it}
+              seasonNum={season}
+              episodeNum={episodes[0]?.number || 1}
+              episodeId={episodes[0]?.id}
+              episodeTitle={episodes[0]?.title}
+            />
+          ) : (
+            <DownloadButton item={it} />
+          )}
           <ListBtn id={id} />
           <button type="button" className="btn" onClick={share}><Icon n="share" s={18} />Partager</button>
           <button type="button" className="btn" onClick={() => { if (requireAuth('signaler un contenu')) setReportOpen(true) }}><Icon n="flag" s={18} />Signaler</button>
@@ -754,6 +1007,14 @@ export function Detail({ id }: { id: number }) {
                       </div>
                       <small className="mu">{e.duration_min} min</small>
                     </a>
+                    <DownloadButton
+                      item={it}
+                      seasonNum={season}
+                      episodeNum={e.number}
+                      episodeId={e.id}
+                      episodeTitle={e.title}
+                      compact
+                    />
                   </li>
                 )
               })}

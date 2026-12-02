@@ -30,7 +30,8 @@ app.set('trust proxy', 1)
 const CSP = [
   "default-src 'self'",
   "script-src 'self' https://plausible.io",
-  "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://*.r2.cloudflarestorage.com https://*.r2.dev https://*.workers.dev https://plausible.io",
+  "worker-src 'self' blob:",
+  "connect-src 'self' https://*.supabase.co wss://*.supabase.co https://*.r2.cloudflarestorage.com https://*.r2.dev https://*.workers.dev https://archive.org https://*.archive.org https://plausible.io",
   "img-src 'self' data: blob: https:",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com data:",
@@ -95,8 +96,15 @@ if (prod) {
 
   app.use(express.static(dist, {
     index: false,
-    setHeaders: (res, p) => res.set('Cache-Control',
-      p.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'public, max-age=3600')
+    setHeaders: (res, p) => {
+      if (p.endsWith('sw.js') || p.endsWith('sw-assets.json')) {
+        res.set('Cache-Control', 'no-cache, no-store, must-revalidate')
+      } else if (p.includes(`${path.sep}assets${path.sep}`)) {
+        res.set('Cache-Control', 'public, max-age=31536000, immutable')
+      } else {
+        res.set('Cache-Control', 'public, max-age=3600')
+      }
+    }
   }))
   app.get(['/studio', '/studio/'], (_req, res) => {
     res.set('Cache-Control', 'no-cache').status(200).type('html').send(studioHtml)

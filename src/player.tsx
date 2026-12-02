@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Hls from 'hls.js'
 import { apiPost } from './api'
+import { buildDownloadKey, openOfflinePlayback } from './offline'
 import { Episode, Item, useApp } from './store'
 import { Icon, Meta, Poster } from './ui'
 
@@ -93,7 +94,7 @@ function getEpisodes(it: Item, season: number): Episode[] {
 }
 
 export function Player({ id, q }: { id: number; q: URLSearchParams }) {
-  const { byId, st, profile, progress, session, role, isPremium, toast } = useApp()
+  const { byId, st, profile, progress, session, role, isOnline, isPremium, toast } = useApp()
   const it = byId(id)
   const trailer = q.has('t')
   const seasonNum = +(q.get('s') || 1)
@@ -110,6 +111,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
   const [buffering, setBuffering] = useState(false)
   const [videoReady, setVideoReady] = useState(false)
   const [src, setSrc] = useState('')
+  const [isOfflineStream, setIsOfflineStream] = useState(false)
   const [videoCrossOrigin, setVideoCrossOrigin] = useState<'anonymous' | undefined>('anonymous')
   const [tracks, setTracks] = useState<SubtitleTrack[]>([])
   const [activeTrackId, setActiveTrackId] = useState<number | 'off'>('off')
@@ -131,7 +133,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
   const [play, setPlay] = useState(true)
   const [ui, setUi] = useState(true)
   const [menu, setMenu] = useState(false)
-  const shouldCheckAds = !isPremium && !profile.kid && !trailer
+  const shouldCheckAds = !isPremium && !profile.kid && !trailer && !isOfflineStream && isOnline
   const [ad, setAd] = useState(shouldCheckAds ? 5 : 0)
   const [activeAd, setActiveAd] = useState<AdDecision | null>(null)
   const [adLoading, setAdLoading] = useState(shouldCheckAds)
@@ -258,16 +260,62 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
     [activeTrack?.id, activeTrack?.vtt_content]
   )
 
-  // Demande d'URL signée + pistes de sous-titres synchronisées auprès du serveur /api/play
+  // Lecture hors connexion prioritaire (0 Mo consommé) ou demande d'URL signée auprès de /api/play
   useEffect(() => {
     if (!session || trailer || !it) return
     let off = false
+    let revokeOfflineUrl: (() => void) | null = null
     setStreamErr(null)
     setVideoReady(false)
+    setIsOfflineStream(false)
     setTracks([])
     setActiveTrackId('off')
     setSyncOffsetMs(0)
     ;(async () => {
+      const applySubtitles = (loadedTracks: SubtitleTrack[]) => {
+        setTracks(loadedTracks)
+        if (loadedTracks.length && st.subLang !== 'Désactivés') {
+          const preferred = loadedTracks.find(tr =>
+            tr.language_label.toLowerCase() === st.subLang.toLowerCase() ||
+            tr.language_code.toLowerCase() === st.subLang.slice(0, 2).toLowerCase()
+          ) || loadedTracks[0]
+          setActiveTrackId(preferred.id)
+          setSyncOffsetMs(preferred.offset_ms || 0)
+        }
+      }
+
+      const dlKey = buildDownloadKey(id, epNum ? seasonNum : undefined, epNum || undefined)
+      const localPlay = await openOfflinePlayback(dlKey, session.user.id)
+      if (off) {
+        if (localPlay.status === 'ok') localPlay.revoke()
+        return
+      }
+
+      if (localPlay.status === 'ok') {
+        revokeOfflineUrl = localPlay.revoke
+        setIsOfflineStream(true)
+        setVideoCrossOrigin(undefined)
+        setAd(0)
+        setActiveAd(null)
+        setAdLoading(false)
+        setSrc(localPlay.url)
+        applySubtitles(localPlay.subtitles)
+        return
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setAd(0)
+        setActiveAd(null)
+        setAdLoading(false)
+        setStreamErr({
+          code: localPlay.status === 'expired' ? 410 : 503,
+          msg: localPlay.status === 'expired'
+            ? 'Ce téléchargement a expiré. Reconnectez-vous à Internet pour le renouveler.'
+            : 'Vous êtes hors connexion et ce titre n’est pas enregistré sur cet appareil.'
+        })
+        return
+      }
+
       const res = await apiPost<{ url?: string; ads?: boolean; subtitles?: SubtitleTrack[] }>('/api/play', {
         titleId: id,
         episodeId: currentEp?.id,
@@ -283,23 +331,17 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
           setActiveAd(null)
           setAdLoading(false)
         }
-        const loadedTracks = Array.isArray(res.data.subtitles) ? res.data.subtitles : []
-        setTracks(loadedTracks)
-        if (loadedTracks.length && st.subLang !== 'Désactivés') {
-          const preferred = loadedTracks.find(tr =>
-            tr.language_label.toLowerCase() === st.subLang.toLowerCase() ||
-            tr.language_code.toLowerCase() === st.subLang.slice(0, 2).toLowerCase()
-          ) || loadedTracks[0]
-          setActiveTrackId(preferred.id)
-          setSyncOffsetMs(preferred.offset_ms || 0)
-        }
+        applySubtitles(Array.isArray(res.data.subtitles) ? res.data.subtitles : [])
       } else if (res.status === 402) {
         setStreamErr({ code: 402, msg: 'Ce contenu est réservé aux abonnés Kora Premium ou Famille.' })
       } else if (res.status === 403) {
         setStreamErr({ code: 403, msg: 'Ce titre n’est pas disponible dans votre pays.' })
       }
     })()
-    return () => { off = true }
+    return () => {
+      off = true
+      if (revokeOfflineUrl) revokeOfflineUrl()
+    }
   }, [id, epNum, seasonNum, trailer, session?.user.id])
 
   // Initialisation HLS.js adaptatif (ABR optimisé 3G/4G/Fibre + reprise auto sur coupure) ou flux MP4/WebM
@@ -714,10 +756,19 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
 
         {streamErr ? (
           <div className="ad">
-            <b>{streamErr.code === 402 ? 'Accès Premium requis' : 'Contenu restreint'}</b>
+            <b>
+              {streamErr.code === 402
+                ? 'Accès Premium requis'
+                : streamErr.code === 503 || streamErr.code === 410
+                  ? 'Mode hors connexion'
+                  : 'Contenu restreint'}
+            </b>
             <span>{streamErr.msg}</span>
             <div className="btns">
               {streamErr.code === 402 && <a className="btn p" href="#/abonnement">Découvrir Kora Premium</a>}
+              {(streamErr.code === 503 || streamErr.code === 410) && (
+                <a className="btn p" href="#/ma-liste?tab=downloads">Voir mes téléchargements</a>
+              )}
               <a className="btn" href={`#/titre/${id}`}>Retour à la fiche</a>
             </div>
           </div>
@@ -833,6 +884,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
                 <b>{trailer ? 'Bande-annonce · ' : ''}{it.title}</b>
                 {currentEp && <small>Saison {seasonNum} · Épisode {currentEp.number} — {currentEp.title}</small>}
               </div>
+              {isOfflineStream && <span className="pill-ok" style={{ fontSize: '0.72rem' }}>Hors ligne · 0 Mo</span>}
               {activeBitrate && <span className="pill-spec" style={{ fontSize: '0.72rem' }}>{activeBitrate}</span>}
               <button
                 type="button"

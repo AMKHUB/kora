@@ -240,7 +240,7 @@ function Routes() {
     case 'confidentialite': return <Privacy />
     case 'cgu': return <Terms />
     case 'ma-liste':
-      return protectedRoute('Ma bibliothèque', 'Connectez-vous pour enregistrer des œuvres dans votre liste et suivre vos lectures.', <MyList />)
+      return protectedRoute('Ma bibliothèque', 'Connectez-vous pour enregistrer des œuvres dans votre liste et retrouver vos téléchargements.', <MyList q={q} />)
     case 'profil':
       return protectedRoute('Mon profil & foyer', 'Connectez-vous pour accéder à vos profils du foyer et à votre historique.', <Profile />)
     case 'parametres':
@@ -286,6 +286,28 @@ function AdminMaintenanceBar() {
   )
 }
 
+function OfflineBanner() {
+  const { isOnline, session } = useApp()
+  const { seg } = useRoute()
+  if (isOnline || seg[0] === 'lire') return null
+  return (
+    <div className="offline-bar" role="status">
+      <div className="offline-bar-text">
+        <Icon n="wifiOff" s={18} />
+        <span>
+          <strong>Vous êtes hors connexion</strong> — Vos films et épisodes enregistrés restent disponibles sans consommation de données.
+        </span>
+      </div>
+      {session && (
+        <a className="btn p" href="#/ma-liste?tab=downloads">
+          <Icon n="down" s={16} />
+          Mes téléchargements
+        </a>
+      )}
+    </div>
+  )
+}
+
 export default function App() {
   return (
     <Provider>
@@ -293,6 +315,7 @@ export default function App() {
       <TopNav />
       <main id="main-content" className="app">
         <AdminMaintenanceBar />
+        <OfflineBanner />
         <Routes />
       </main>
       <Consent />

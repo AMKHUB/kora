@@ -1,6 +1,7 @@
 import {
   assertCsrf,
   enforceRateLimit,
+  getPlatformSettings,
   getSessionContext,
   getSupabaseConfig,
   readJsonBody,
@@ -25,8 +26,30 @@ export default async function handler(req, res) {
   let episodeId = body.episodeId ? Number(body.episodeId) : undefined
   const seasonNum = body.seasonNum ? Number(body.seasonNum) : undefined
   const epNum = body.epNum ? Number(body.epNum) : undefined
+  const forDownload = Boolean(body.forDownload)
 
   if (!Number.isInteger(titleId) || titleId <= 0) return sendJson(res, 400, { error: 'Titre invalide.' })
+
+  if (forDownload && ctx.role !== 'admin') {
+    const ps = await getPlatformSettings()
+    if (!ps?.billingSimulation) {
+      const { data: subs } = await ctx.sb
+        .from('subscriptions')
+        .select('plan_id,status,current_period_end')
+        .eq('account_id', ctx.user.id)
+        .eq('status', 'active')
+        .order('id', { ascending: false })
+        .limit(1)
+      const sub = subs?.[0]
+      const validPlan = sub && (sub.plan_id === 'premium' || sub.plan_id === 'family')
+      const notExpired = !sub?.current_period_end || new Date(sub.current_period_end).getTime() > Date.now()
+      if (!validPlan || !notExpired) {
+        return sendJson(res, 402, {
+          error: 'Le téléchargement hors connexion est réservé aux abonnés Kora Premium et Famille.'
+        })
+      }
+    }
+  }
 
   if (epNum && !episodeId) {
     const { data } = await ctx.sb
@@ -59,17 +82,17 @@ export default async function handler(req, res) {
       return sendJson(res, 200, {
         url: data.url,
         mime: data.mime || null,
-        ads: data.ads,
+        ads: forDownload ? [] : data.ads,
         subtitles: Array.isArray(data.subtitles) ? data.subtitles : []
       })
     }
     if (resp.ok && data?.r2Path) {
-      const r2Url = createR2PlaybackUrl(data.r2Path, 3600)
+      const r2Url = createR2PlaybackUrl(data.r2Path, forDownload ? 7200 : 3600)
       if (r2Url) {
         return sendJson(res, 200, {
           url: r2Url,
           mime: data.mime || null,
-          ads: data.ads,
+          ads: forDownload ? [] : data.ads,
           subtitles: Array.isArray(data.subtitles) ? data.subtitles : []
         })
       }
