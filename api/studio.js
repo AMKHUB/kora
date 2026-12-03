@@ -26,52 +26,59 @@ export default async function handler(req, res) {
   const action = getQuery(req).get('action') || ''
 
   if (req.method === 'GET' && action === 'data') {
-    const [ch, ti, ps] = await Promise.all([
+    const [ch, ti, ps, dash] = await Promise.all([
       db.from('creator_channels').select('channel_name,bio,country').eq('account_id', uid).maybeSingle(),
       db.from('titles')
-        .select('id,title,type,year,country,original_language,age_rating,duration_min,synopsis_short,synopsis_long,status,poster_url,backdrop_url,created_at,title_genres(genres(name)),title_people(role,position,people(name)),seasons(number,episodes(id,number,title,synopsis,duration_min,intro_end_sec,video_assets(id)))')
+        .select('id,title,type,year,country,original_language,age_rating,duration_min,synopsis_short,synopsis_long,status,poster_url,backdrop_url,rental_price_xof,premiere_at,created_at,rights(access,country),title_genres(genres(name)),title_people(role,position,people(name)),seasons(number,episodes(id,number,title,synopsis,duration_min,intro_end_sec,video_assets(id)))')
         .eq('creator_id', uid)
         .order('id', { ascending: false }),
-      getPlatformSettings()
+      getPlatformSettings(),
+      db.rpc('studio_creator_dashboard').then(r => r, () => ({ data: null }))
     ])
-    const titles = (ti.data || []).map(t => ({
-      id: t.id,
-      title: t.title,
-      type: t.type,
-      year: t.year || new Date().getFullYear(),
-      country: t.country || 'Mali',
-      original_language: t.original_language || 'fr',
-      age_rating: t.age_rating || 'Tous',
-      duration_min: t.duration_min || 45,
-      synopsis_short: t.synopsis_short || '',
-      synopsis_long: t.synopsis_long || '',
-      director: (t.title_people || []).filter(x => x.role === 'director').map(x => x.people?.name).filter(Boolean).join(', '),
-      cast: (t.title_people || []).filter(x => x.role === 'actor').sort((a, b) => a.position - b.position).map(x => x.people?.name).filter(Boolean).join(', '),
-      genres: (t.title_genres || []).map(x => x.genres?.name).filter(Boolean),
-      status: t.status,
-      poster_url: t.poster_url || '',
-      backdrop_url: t.backdrop_url || '',
-      episodes: (t.seasons || []).sort((a, b) => a.number - b.number).flatMap(s =>
-        (s.episodes || []).sort((a, b) => a.number - b.number).map(e => ({
-          localId: `db-${e.id}`,
-          dbId: e.id,
-          season: s.number,
-          number: e.number,
-          title: e.title,
-          synopsis: e.synopsis || '',
-          duration_min: e.duration_min || 45,
-          intro_end_sec: e.intro_end_sec || 75,
-          hasUploadedVideo: !!(e.video_assets?.length)
-        }))
-      ),
-      rights_scope: 'world',
-      access_tier: 'free',
-      created_at: t.created_at
-    }))
+    const titles = (ti.data || []).map(t => {
+      const firstRight = (t.rights || [])[0]
+      return {
+        id: t.id,
+        title: t.title,
+        type: t.type,
+        year: t.year || new Date().getFullYear(),
+        country: t.country || 'Mali',
+        original_language: t.original_language || 'fr',
+        age_rating: t.age_rating || 'Tous',
+        duration_min: t.duration_min || 45,
+        synopsis_short: t.synopsis_short || '',
+        synopsis_long: t.synopsis_long || '',
+        director: (t.title_people || []).filter(x => x.role === 'director').map(x => x.people?.name).filter(Boolean).join(', '),
+        cast: (t.title_people || []).filter(x => x.role === 'actor').sort((a, b) => a.position - b.position).map(x => x.people?.name).filter(Boolean).join(', '),
+        genres: (t.title_genres || []).map(x => x.genres?.name).filter(Boolean),
+        status: t.status,
+        poster_url: t.poster_url || '',
+        backdrop_url: t.backdrop_url || '',
+        rental_price_xof: t.rental_price_xof || null,
+        premiere_at: t.premiere_at || null,
+        episodes: (t.seasons || []).sort((a, b) => a.number - b.number).flatMap(s =>
+          (s.episodes || []).sort((a, b) => a.number - b.number).map(e => ({
+            localId: `db-${e.id}`,
+            dbId: e.id,
+            season: s.number,
+            number: e.number,
+            title: e.title,
+            synopsis: e.synopsis || '',
+            duration_min: e.duration_min || 45,
+            intro_end_sec: e.intro_end_sec || 75,
+            hasUploadedVideo: !!(e.video_assets?.length)
+          }))
+        ),
+        rights_scope: firstRight?.country === 'Mali' ? 'mali' : (t.rights || []).length > 1 ? 'west_africa' : 'world',
+        access_tier: firstRight?.access === 'rent' ? 'rent' : firstRight?.access === 'premium' ? 'premium' : 'free',
+        created_at: t.created_at
+      }
+    })
     const r2Active = isR2Configured() || Boolean(ps?.r2Enabled)
     return sendJson(res, 200, {
       channel: ch.data ? { channel_name: ch.data.channel_name, bio: ch.data.bio || '', country: ch.data.country || 'Mali' } : null,
       titles,
+      earnings: dash?.data || null,
       r2Enabled: r2Active,
       maxVideoMb: r2Active ? 5120 : 50
     })
@@ -197,6 +204,15 @@ export default async function handler(req, res) {
       }
     }
 
+    const rentalPrice = body.rental_price_xof && Number(body.rental_price_xof) > 0
+      ? Math.min(25000, Math.round(Number(body.rental_price_xof)))
+      : null
+    let premiereIso = null
+    if (body.premiere_at) {
+      const d = new Date(String(body.premiere_at))
+      if (!Number.isNaN(d.getTime())) premiereIso = d.toISOString()
+    }
+
     const payload = {
       creator_id: uid,
       title,
@@ -212,6 +228,8 @@ export default async function handler(req, res) {
       is_new: true,
       poster_url: posterUrl || null,
       backdrop_url: backdropUrl || null,
+      rental_price_xof: rentalPrice,
+      premiere_at: premiereIso,
       updated_at: new Date().toISOString()
     }
 
@@ -255,15 +273,14 @@ export default async function handler(req, res) {
     await db.from('title_languages').delete().eq('title_id', tid)
     await db.from('title_languages').insert({ title_id: tid, language_code: payload.original_language, kind: 'audio' })
 
-    // Droits territoriaux & paywall (inclut '*' pour monde entier Premium — Finding #8 !)
     await db.from('rights').delete().eq('title_id', tid)
-    const accessTier = body.access_tier === 'premium' ? 'premium' : 'free'
+    const accessTier = body.access_tier === 'rent' ? 'rent' : body.access_tier === 'premium' ? 'premium' : 'free'
     if (body.rights_scope === 'mali') {
       await db.from('rights').insert({ title_id: tid, country: 'Mali', access: accessTier })
     } else if (body.rights_scope === 'west_africa') {
       await db.from('rights').insert(['Mali', 'Sénégal', 'Côte d’Ivoire', 'Burkina Faso', 'Guinée', 'Niger'].map(c => ({ title_id: tid, country: c, access: accessTier })))
-    } else if (accessTier === 'premium') {
-      await db.from('rights').insert({ title_id: tid, country: '*', access: 'premium' })
+    } else if (accessTier === 'premium' || accessTier === 'rent') {
+      await db.from('rights').insert({ title_id: tid, country: '*', access: accessTier })
     }
 
     const episodeMap = []

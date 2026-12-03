@@ -94,7 +94,7 @@ function getEpisodes(it: Item, season: number): Episode[] {
 }
 
 export function Player({ id, q }: { id: number; q: URLSearchParams }) {
-  const { byId, st, profile, progress, session, role, isOnline, isPremium, toast } = useApp()
+  const { byId, st, set, profile, progress, session, role, isOnline, isPremium, hasRental, toast } = useApp()
   const it = byId(id)
   const trailer = q.has('t')
   const seasonNum = +(q.get('s') || 1)
@@ -133,7 +133,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
   const [play, setPlay] = useState(true)
   const [ui, setUi] = useState(true)
   const [menu, setMenu] = useState(false)
-  const shouldCheckAds = !isPremium && !profile.kid && !trailer && !isOfflineStream && isOnline
+  const shouldCheckAds = !isPremium && !hasRental(id) && !profile.kid && !trailer && !isOfflineStream && isOnline
   const [ad, setAd] = useState(shouldCheckAds ? 5 : 0)
   const [activeAd, setActiveAd] = useState<AdDecision | null>(null)
   const [adLoading, setAdLoading] = useState(shouldCheckAds)
@@ -471,15 +471,43 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
     }
   }, [voiceBoost, src])
 
-  // Changement de qualité HLS
+  // Changement de qualité HLS & Mode Économie de forfait mobile (plafond 360p/480p)
   useEffect(() => {
     const hls = hlsRef.current
     if (!hls) return
+    if (st.dataSaver) {
+      let capIdx = -1
+      hls.levels.forEach((l, idx) => {
+        if (l.height <= 480) capIdx = idx
+      })
+      hls.autoLevelCapping = capIdx >= 0 ? capIdx : 0
+    } else {
+      hls.autoLevelCapping = -1
+    }
     if (qual === 'Auto') { hls.currentLevel = -1; return }
     const targetH = parseInt(qual, 10)
     const idx = hls.levels.findIndex(l => l.height === targetH)
     if (idx >= 0) hls.currentLevel = idx
-  }, [qual])
+  }, [qual, st.dataSaver])
+
+  const triggerCastOrAirPlay = async () => {
+    const v = vref.current as any
+    if (!v) return
+    if (typeof v.webkitShowPlaybackTargetPicker === 'function') {
+      v.webkitShowPlaybackTargetPicker()
+      return
+    }
+    if (v.remote && typeof v.remote.prompt === 'function') {
+      try {
+        await v.remote.prompt()
+        return
+      } catch {
+        toast('Aucun écran Cast ou AirPlay détecté sur ce réseau.', 'info')
+        return
+      }
+    }
+    toast('Ouvrez le menu Cast de votre navigateur ou AirPlay pour projeter sur votre téléviseur.', 'info')
+  }
 
   // Minuterie pub (image / autopromo / sécurité vidéo) + mode aperçu uniquement quand aucun fichier vidéo n'existe
   useEffect(() => {
@@ -885,7 +913,17 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
                 {currentEp && <small>Saison {seasonNum} · Épisode {currentEp.number} — {currentEp.title}</small>}
               </div>
               {isOfflineStream && <span className="pill-ok" style={{ fontSize: '0.72rem' }}>Hors ligne · 0 Mo</span>}
+              {st.dataSaver && !isOfflineStream && <span className="pill-spec" style={{ fontSize: '0.72rem' }}>Éco données</span>}
               {activeBitrate && <span className="pill-spec" style={{ fontSize: '0.72rem' }}>{activeBitrate}</span>}
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={triggerCastOrAirPlay}
+                aria-label="Diffuser sur un téléviseur (Cast ou AirPlay)"
+                title="Diffuser sur TV (Cast / AirPlay)"
+              >
+                <Icon n="cast" />
+              </button>
               <button
                 type="button"
                 className={'icon-btn' + (activeTrack ? ' active-ctl' : '')}
@@ -955,6 +993,11 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
                 <label className="chk" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                   <input type="checkbox" checked={voiceBoost} onChange={e => setVoiceBoost(e.target.checked)} />
                   <span>Voix claire (normalisation son)</span>
+                </label>
+
+                <label className="chk" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <input type="checkbox" checked={Boolean(st.dataSaver)} onChange={e => set({ dataSaver: e.target.checked })} />
+                  <span>Économie de forfait (plafond 480p)</span>
                 </label>
 
                 <label>Vitesse

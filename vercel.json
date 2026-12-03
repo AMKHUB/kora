@@ -3,6 +3,7 @@
   "outputDirectory": "dist",
   "rewrites": [
     { "source": "/api/webhooks/ligdicash", "destination": "/api/checkout?action=callback" },
+    { "source": "/s/:id", "destination": "/api/catalog?action=share&id=:id" },
     { "source": "/studio", "destination": "/studio.html" },
     { "source": "/studio/", "destination": "/studio.html" }
   ],

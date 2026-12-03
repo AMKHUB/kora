@@ -151,10 +151,14 @@ export const LIGDICASH_COUNTRIES: PaymentCountryOption[] = [
 ]
 
 export type CheckoutFlow = 'redirect' | 'straight' | 'wallet'
+export type PurchaseKind = 'subscription' | 'pass' | 'rental' | 'gift'
 
 export type CheckoutRequest = {
-  planId: 'premium' | 'family'
-  billing: 'month' | 'year'
+  purchaseKind?: PurchaseKind
+  planId?: 'pass_24h' | 'pass_weekend' | 'premium' | 'family'
+  billing?: '24h' | 'weekend' | 'month' | 'year'
+  targetTitleId?: number
+  recipientNote?: string
   provider?: string
   customerRef?: string
   countryIso?: string
@@ -169,6 +173,10 @@ export type CheckoutInitResult =
       simulated?: boolean
       flow: CheckoutFlow
       txId: string
+      purchaseKind?: PurchaseKind
+      targetTitleId?: number | null
+      giftCode?: string | null
+      expiresAt?: string
       status: 'PENDING' | 'SUCCESS'
       paymentUrl?: string
       requiresRedirect?: boolean
@@ -187,6 +195,11 @@ export type VerifyPaymentResult = {
   status: 'PENDING' | 'SUCCESS' | 'FAILED'
   ligdicashStatus?: 'pending' | 'completed' | 'nocompleted'
   delivered: boolean
+  purchaseKind?: PurchaseKind
+  targetTitleId?: number | null
+  giftCode?: string | null
+  planId?: string | null
+  billingCycle?: string | null
   reference?: string
   charged?: string | null
   currency?: string
@@ -196,12 +209,29 @@ export type VerifyPaymentResult = {
 
 export async function processPaymentCheckout(req: CheckoutRequest, isSimulation: boolean): Promise<CheckoutInitResult> {
   if (isSimulation) {
+    const sim = await apiPost<any>('/api/checkout?action=simulate-purchase', {
+      purchaseKind: req.purchaseKind || 'subscription',
+      planId: req.planId || 'premium',
+      billing: req.billing || 'month',
+      targetTitleId: req.targetTitleId,
+      recipientNote: req.recipientNote
+    })
+    if (!sim.ok) {
+      return {
+        ok: false,
+        error: sim.data?.error || 'Impossible d’activer cette offre en mode découverte.'
+      }
+    }
     const ref = `SIM-${Date.now().toString(36).toUpperCase()}`
     return {
       ok: true,
       simulated: true,
       flow: 'redirect',
       txId: ref,
+      purchaseKind: req.purchaseKind || 'subscription',
+      targetTitleId: sim.data?.title_id || req.targetTitleId || null,
+      giftCode: sim.data?.gift_code || null,
+      expiresAt: sim.data?.expires_at,
       status: 'SUCCESS',
       reference: ref
     }
@@ -221,6 +251,9 @@ export async function processPaymentCheckout(req: CheckoutRequest, isSimulation:
     ok: true,
     flow: (res.data.flow || req.flow) as CheckoutFlow,
     txId: res.data.txId,
+    purchaseKind: res.data.purchaseKind || req.purchaseKind,
+    targetTitleId: res.data.targetTitleId || req.targetTitleId || null,
+    giftCode: res.data.giftCode || null,
     status: 'PENDING',
     paymentUrl: res.data.paymentUrl || '',
     requiresRedirect: Boolean(res.data.requiresRedirect && res.data.paymentUrl),
@@ -229,8 +262,10 @@ export async function processPaymentCheckout(req: CheckoutRequest, isSimulation:
 }
 
 export async function requestLigdicashWalletOtp(params: {
-  planId: 'premium' | 'family'
-  billing: 'month' | 'year'
+  purchaseKind?: PurchaseKind
+  planId?: 'pass_24h' | 'pass_weekend' | 'premium' | 'family'
+  billing?: '24h' | 'weekend' | 'month' | 'year'
+  targetTitleId?: number
   customerRef: string
   countryIso: string
 }): Promise<{ ok: boolean; message?: string; error?: string }> {
@@ -257,6 +292,11 @@ export async function checkPaymentStatus(txId: string): Promise<VerifyPaymentRes
     status: (res.data.status || 'PENDING') as VerifyPaymentResult['status'],
     ligdicashStatus: res.data.ligdicashStatus,
     delivered: Boolean(res.data.delivered),
+    purchaseKind: res.data.purchaseKind,
+    targetTitleId: res.data.targetTitleId ?? null,
+    giftCode: res.data.giftCode ?? null,
+    planId: res.data.planId ?? null,
+    billingCycle: res.data.billingCycle ?? null,
     reference: res.data.txId || txId,
     charged: res.data.charged,
     currency: res.data.currency || 'XOF',
@@ -280,6 +320,11 @@ export async function verifyPaymentTransaction(txId: string): Promise<VerifyPaym
     status: (res.data.status || 'PENDING') as VerifyPaymentResult['status'],
     ligdicashStatus: res.data.ligdicashStatus,
     delivered: Boolean(res.data.delivered),
+    purchaseKind: res.data.purchaseKind,
+    targetTitleId: res.data.targetTitleId ?? null,
+    giftCode: res.data.giftCode ?? null,
+    planId: res.data.planId ?? null,
+    billingCycle: res.data.billingCycle ?? null,
     reference: res.data.reference || res.data.txId || txId,
     charged: res.data.charged,
     currency: res.data.currency || 'XOF',

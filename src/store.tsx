@@ -33,6 +33,9 @@ export type Item = {
   poster?: string
   backdrop?: string
   trailer?: string
+  clipUrl?: string
+  rentalPriceXof?: number
+  premiereAt?: string
   quality?: '4K' | 'HD'
   hdr?: boolean
   audioDesc?: boolean
@@ -49,8 +52,23 @@ export type Catalog = {
   rows: Record<string, number[]>
 }
 
-export type PlanId = 'free' | 'premium' | 'family'
+export type PlanId = 'free' | 'pass_24h' | 'pass_weekend' | 'premium' | 'family'
 export type ThemeMode = 'dark' | 'black' | 'light'
+
+export type ActiveRental = {
+  titleId: number
+  expiresAt: string
+}
+
+export type GiftCodeEntry = {
+  code: string
+  planId: string
+  durationDays: number
+  amountXof: number
+  recipientNote?: string
+  status: string
+  createdAt: string
+}
 
 export type Profile = {
   id: string
@@ -64,12 +82,14 @@ export type Profile = {
   hasPin?: boolean
 }
 
+export type BillingCycle = 'month' | 'year' | '24h' | 'weekend'
+
 export type Invoice = {
   id: string
   date: string
   planId: PlanId
   planName: string
-  billing: 'month' | 'year'
+  billing: BillingCycle
   amountXof: number
   provider: string
   reference: string
@@ -105,7 +125,7 @@ export type State = {
   profiles: Profile[]
   cur: string
   plan: PlanId
-  billing: 'month' | 'year'
+  billing: BillingCycle
   cancelAtPeriodEnd: boolean
   periodEnd: string
   invoices: Invoice[]
@@ -117,9 +137,14 @@ export type State = {
   audioLang: string
   subSize: 'petit' | 'normal' | 'grand'
   defaultQuality: string
+  dataSaver: boolean
   autoNext: boolean
   accountName: string
   accountCountry: string
+  referralCode: string
+  rentals: ActiveRental[]
+  giftCodes: GiftCodeEntry[]
+  premiereReminders: number[]
 }
 
 const KEY = 'kora-state-v3'
@@ -226,6 +251,38 @@ export const PLANS: {
   }
 ]
 
+export const MICRO_PASSES: {
+  id: 'pass_24h' | 'pass_weekend'
+  name: string
+  durationLabel: string
+  priceXof: number
+  billing: '24h' | 'weekend'
+  tagline: string
+  downloads: boolean
+  perks: string[]
+}[] = [
+  {
+    id: 'pass_24h',
+    name: 'Pass 24h',
+    durationLabel: '24 heures',
+    priceXof: 200,
+    billing: '24h',
+    tagline: 'Idéal pour une soirée cinéma sans engagement',
+    downloads: false,
+    perks: ['Tout le catalogue sans publicité', 'Qualité Full HD 1080p', 'Fin automatique après 24h (aucun prélèvement)']
+  },
+  {
+    id: 'pass_weekend',
+    name: 'Pass Week-end',
+    durationLabel: '72 heures',
+    priceXof: 500,
+    billing: 'weekend',
+    tagline: '3 jours complets avec téléchargement hors ligne inclus',
+    downloads: true,
+    perks: ['72h sans publicité sur 2 écrans', 'Téléchargements hors connexion inclus', 'Fin automatique après 72h']
+  }
+]
+
 function detectDevice(): DeviceInfo {
   let id = 'dev-local'
   try {
@@ -265,9 +322,14 @@ const init: State = {
   audioLang: 'Original',
   subSize: 'normal',
   defaultQuality: 'Auto',
+  dataSaver: false,
   autoNext: true,
   accountName: '',
-  accountCountry: 'Mali'
+  accountCountry: 'Mali',
+  referralCode: '',
+  rentals: [],
+  giftCodes: [],
+  premiereReminders: []
 }
 
 function loadPrefs(): State {
@@ -282,6 +344,7 @@ function loadPrefs(): State {
       audioLang: parsed.audioLang || 'Original',
       subSize: parsed.subSize || 'normal',
       defaultQuality: parsed.defaultQuality || 'Auto',
+      dataSaver: Boolean(parsed.dataSaver),
       autoNext: parsed.autoNext ?? true,
       recentSearches: Array.isArray(parsed.recentSearches) ? parsed.recentSearches : []
     }
@@ -338,6 +401,15 @@ type Ctx = {
   maintenanceMessage: string
   role: string
   isPremium: boolean
+  canDownload: boolean
+  hasRental: (titleId: number) => boolean
+  addRentalLocal: (titleId: number, expiresAt?: string) => void
+  addGiftCodeLocal: (entry: GiftCodeEntry) => void
+  redeemGiftCode: (code: string) => Promise<{ ok: boolean; error?: string }>
+  applyReferralCode: (code: string) => Promise<{ ok: boolean; error?: string; message?: string }>
+  togglePremiereReminder: (titleId: number) => Promise<void>
+  installPromptAvailable: boolean
+  triggerInstallApp: () => Promise<'installed' | 'ios-guide' | 'unavailable'>
   unreadCount: number
   toasts: Toast[]
   toast: (msg: string, kind?: Toast['kind']) => void
@@ -357,8 +429,8 @@ type Ctx = {
   deleteProfile: (id: string) => Promise<void>
   selectProfile: (id: string) => void
   verifyProfilePin: (profileId: string, pin: string) => Promise<boolean>
-  subscribePlan: (planId: PlanId, billing: 'month' | 'year', provider: string, customerRef?: string) => Promise<{ ok: boolean; error?: string }>
-  applyVerifiedSubscription: (planId: PlanId, billing: 'month' | 'year', provider: string, reference: string, chargedAmount?: string | number) => void
+  subscribePlan: (planId: PlanId, billing: BillingCycle, provider: string, customerRef?: string) => Promise<{ ok: boolean; error?: string }>
+  applyVerifiedSubscription: (planId: PlanId, billing: BillingCycle, provider: string, reference: string, chargedAmount?: string | number) => void
   cancelSubscription: (cancel: boolean) => void
   updateAccount: (name: string, country: string) => Promise<void>
   revokeDevice: (deviceId: string) => Promise<void>
@@ -385,6 +457,28 @@ export function Provider({ children }: { children: ReactNode }) {
   const [maintenanceMessage, setMaintenanceMessage] = useState('Nous effectuons une mise à jour pour améliorer votre expérience cinéma sur Kora. Le service sera de retour très bientôt.')
   const [role, setRole] = useState('user')
   const [toasts, setToasts] = useState<Toast[]>([])
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null)
+  const [isStandaloneApp, setIsStandaloneApp] = useState(() => {
+    if (typeof window === 'undefined') return false
+    return window.matchMedia?.('(display-mode: standalone)').matches || Boolean((navigator as any).standalone)
+  })
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault()
+      setDeferredPrompt(e)
+    }
+    const onAppInstalled = () => {
+      setDeferredPrompt(null)
+      setIsStandaloneApp(true)
+    }
+    window.addEventListener('beforeinstallprompt', onBeforeInstall)
+    window.addEventListener('appinstalled', onAppInstalled)
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall)
+      window.removeEventListener('appinstalled', onAppInstalled)
+    }
+  }, [])
 
   const toast = useCallback((msg: string, kind: Toast['kind'] = 'info') => {
     const id = Date.now() + Math.floor(Math.random() * 1000)
@@ -420,11 +514,12 @@ export function Provider({ children }: { children: ReactNode }) {
         audioLang: st.audioLang,
         subSize: st.subSize,
         defaultQuality: st.defaultQuality,
+        dataSaver: st.dataSaver,
         autoNext: st.autoNext,
         recentSearches: st.recentSearches
       }))
     } catch { /* stockage indisponible */ }
-  }, [st.theme, st.subLang, st.audioLang, st.subSize, st.defaultQuality, st.autoNext, st.recentSearches])
+  }, [st.theme, st.subLang, st.audioLang, st.subSize, st.defaultQuality, st.dataSaver, st.autoNext, st.recentSearches])
 
   const reloadCatalog = useCallback(() => {
     loadCatalog().then(setCat).catch(() => setCat({ items: [], hero: 0, rows: {} }))
@@ -619,16 +714,35 @@ export function Provider({ children }: { children: ReactNode }) {
         id: String(n.id), title: n.title, body: n.body, kind: n.kind || 'info', link: n.link || undefined, read: !!n.read_at, date: n.created_at
       }))
 
+      const mappedRentals: ActiveRental[] = (d.rentals || []).map((r: any) => ({
+        titleId: Number(r.title_id),
+        expiresAt: r.expires_at
+      }))
+
+      const mappedGifts: GiftCodeEntry[] = (d.gift_codes || []).map((g: any) => ({
+        code: g.code,
+        planId: g.plan_id,
+        durationDays: Number(g.duration_days || 30),
+        amountXof: Number(g.amount_xof || 0),
+        recipientNote: g.recipient_note || undefined,
+        status: g.status || 'active',
+        createdAt: g.created_at
+      }))
+
       setSt(s => ({
         ...s,
         accountName: d.account?.name || s.accountName,
         accountCountry: d.account?.country || s.accountCountry || 'Mali',
+        referralCode: d.account?.referral_code || s.referralCode || '',
         plan: dbPlan,
         cancelAtPeriodEnd: !!d.subscription?.cancel_at_period_end,
         periodEnd: d.subscription?.current_period_end || s.periodEnd,
         invoices: mappedInvoices,
         devices: mappedDevices,
         notifications: mappedNotifs,
+        rentals: mappedRentals,
+        giftCodes: mappedGifts,
+        premiereReminders: Array.isArray(d.premiere_reminders) ? d.premiere_reminders.map(Number) : s.premiereReminders,
         ...(d.profiles?.length ? {
           cur: d.profiles.some((p: any) => p.id === s.cur) ? s.cur : d.profiles[0].id,
           subLang: d.profiles[0].subtitle_lang || s.subLang,
@@ -670,7 +784,20 @@ export function Provider({ children }: { children: ReactNode }) {
   })()
 
   const items = mergedCatalogItems.filter(i => !session || !profile.kid || i.age === 'Tous' || i.age === '7+')
-  const isPremium = !!session && (st.plan === 'premium' || st.plan === 'family')
+  const isPremium = !!session && (
+    st.plan === 'premium' ||
+    st.plan === 'family' ||
+    st.plan === 'pass_24h' ||
+    st.plan === 'pass_weekend'
+  )
+  const canDownload = !!session && (
+    st.plan === 'premium' ||
+    st.plan === 'family' ||
+    st.plan === 'pass_weekend' ||
+    role === 'admin'
+  )
+  const isIosBrowser = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent)
+  const installPromptAvailable = !isStandaloneApp && (Boolean(deferredPrompt) || isIosBrowser)
   const unreadCount = session ? st.notifications.filter(n => !n.read).length : 0
 
   // Synchroniser automatiquement les progressions enregistrées hors ligne dès le retour du réseau
@@ -706,6 +833,77 @@ export function Provider({ children }: { children: ReactNode }) {
     maintenanceMessage,
     role,
     isPremium,
+    canDownload,
+    hasRental: titleId => st.rentals.some(r => r.titleId === titleId && new Date(r.expiresAt).getTime() > Date.now()),
+    addRentalLocal: (titleId, expiresAt) => {
+      const exp = expiresAt || new Date(Date.now() + 48 * 3_600_000).toISOString()
+      setSt(s => ({
+        ...s,
+        rentals: [{ titleId, expiresAt: exp }, ...s.rentals.filter(r => r.titleId !== titleId)]
+      }))
+    },
+    addGiftCodeLocal: entry => {
+      setSt(s => ({
+        ...s,
+        giftCodes: [entry, ...s.giftCodes.filter(g => g.code !== entry.code)]
+      }))
+    },
+    redeemGiftCode: async code => {
+      if (!requireAuth('activer une carte cadeau')) return { ok: false, error: 'Connexion requise.' }
+      const res = await apiPost<any>('/api/me?action=redeem-gift', { code })
+      if (!res.ok) return { ok: false, error: res.data?.error || 'Code cadeau invalide.' }
+      const nextPlan = (res.data.plan_id as PlanId) || 'premium'
+      const nextEnd = res.data.period_end || new Date(Date.now() + 30 * 86_400_000).toISOString()
+      setSt(s => ({
+        ...s,
+        plan: nextPlan,
+        periodEnd: nextEnd,
+        cancelAtPeriodEnd: true,
+        giftCodes: s.giftCodes.map(g => g.code === code.trim().toUpperCase() ? { ...g, status: 'redeemed' } : g)
+      }))
+      toast(`Carte cadeau activée (${res.data.duration_days || 30} jours Kora) !`, 'ok')
+      return { ok: true }
+    },
+    applyReferralCode: async code => {
+      if (!requireAuth('valider un code de parrainage')) return { ok: false, error: 'Connexion requise.' }
+      const res = await apiPost<any>('/api/me?action=apply-referral', { code })
+      if (!res.ok) return { ok: false, error: res.data?.error || 'Code parrain invalide.' }
+      setSt(s => ({
+        ...s,
+        plan: (res.data.plan_id as PlanId) || s.plan,
+        periodEnd: res.data.period_end || s.periodEnd
+      }))
+      toast(res.data.message || 'Bonus parrainage activé !', 'ok')
+      return { ok: true, message: res.data.message }
+    },
+    togglePremiereReminder: async titleId => {
+      if (!requireAuth('programmer un rappel d’avant-première')) return
+      const has = st.premiereReminders.includes(titleId)
+      setSt(s => ({
+        ...s,
+        premiereReminders: has
+          ? s.premiereReminders.filter(x => x !== titleId)
+          : [...s.premiereReminders, titleId]
+      }))
+      await apiPost('/api/me?action=toggle-reminder', { titleId, remove: has })
+      toast(has ? 'Rappel retiré.' : 'Rappel activé ! Vous serez averti dès l’ouverture de la séance.', 'ok')
+    },
+    installPromptAvailable,
+    triggerInstallApp: async () => {
+      if (deferredPrompt) {
+        deferredPrompt.prompt()
+        const choice = await deferredPrompt.userChoice.catch(() => ({ outcome: 'dismissed' }))
+        if (choice?.outcome === 'accepted') {
+          setDeferredPrompt(null)
+          setIsStandaloneApp(true)
+          toast('Kora a été ajouté à votre écran d’accueil !', 'ok')
+          return 'installed'
+        }
+        return 'unavailable'
+      }
+      if (isIosBrowser) return 'ios-guide'
+      return 'unavailable'
+    },
     unreadCount,
     toasts,
     toast,
@@ -844,18 +1042,24 @@ export function Provider({ children }: { children: ReactNode }) {
       return Boolean(res.data.valid)
     },
     applyVerifiedSubscription: (planId, billing, provider, reference, chargedAmount) => {
+      const micro = MICRO_PASSES.find(m => m.id === planId)
       const plan = PLANS.find(p => p.id === planId) || PLANS[1]
-      const fallbackAmount = billing === 'year' ? plan.priceYear : plan.priceMonth
+      const label = micro ? micro.name : plan.name
+      const fallbackAmount = micro ? micro.priceXof : (billing === 'year' ? plan.priceYear : plan.priceMonth)
       const numericCharged = chargedAmount !== undefined && chargedAmount !== null
         ? Math.round(Number(chargedAmount) || fallbackAmount)
         : fallbackAmount
-      const days = billing === 'year' ? 365 : 30
-      const periodEnd = new Date(Date.now() + 86400000 * days).toISOString()
+      const durationMs = planId === 'pass_24h'
+        ? 24 * 3_600_000
+        : planId === 'pass_weekend'
+          ? 72 * 3_600_000
+          : (billing === 'year' ? 365 : 30) * 86_400_000
+      const periodEnd = new Date(Date.now() + durationMs).toISOString()
       const inv: Invoice = {
         id: reference,
         date: new Date().toISOString(),
         planId,
-        planName: plan.name,
+        planName: label,
         billing,
         amountXof: numericCharged,
         provider,
@@ -866,41 +1070,53 @@ export function Provider({ children }: { children: ReactNode }) {
         ...s,
         plan: planId,
         billing,
-        cancelAtPeriodEnd: false,
+        cancelAtPeriodEnd: Boolean(micro),
         periodEnd,
         invoices: s.invoices.some(i => i.reference === reference) ? s.invoices : [inv, ...s.invoices]
       }))
-      toast(`Paiement confirmé — Kora ${plan.name} est activé !`, 'ok')
+      toast(`Paiement confirmé — Kora ${label} est activé !`, 'ok')
     },
-    subscribePlan: async (planId, billing, provider, customerRef = '') => {
+    subscribePlan: async (planId, billing, provider, _customerRef = '') => {
       if (!requireAuth('gérer votre abonnement')) return { ok: false, error: 'Connexion requise.' }
-      const plan = PLANS.find(p => p.id === planId)!
-      const amount = billing === 'year' ? plan.priceYear : plan.priceMonth
+      const micro = MICRO_PASSES.find(m => m.id === planId)
+      const plan = PLANS.find(p => p.id === planId) || PLANS[0]
+      const label = micro ? micro.name : plan.name
+      const amount = micro ? micro.priceXof : (billing === 'year' ? plan.priceYear : plan.priceMonth)
       const ref = `SIM-${Date.now().toString(36).toUpperCase()}`
 
       if (planId !== 'free' && !billingSimulation) {
-        return { ok: false, error: 'Veuillez finaliser et confirmer votre paiement pour activer cet abonnement.' }
+        return { ok: false, error: 'Veuillez finaliser et confirmer votre paiement pour activer cet accès.' }
       }
 
+      let serverExp = ''
       if (planId !== 'free' && billingSimulation) {
-        const chk = await apiPost('/api/me?action=check-simulation')
-        if (!chk.ok) {
-          setBillingSimulation(false)
-          toast(chk.data.error || 'Paiement requis pour activer cette formule.', 'err')
-          return { ok: false, error: chk.data.error }
+        const sim = await apiPost<any>('/api/checkout?action=simulate-purchase', {
+          purchaseKind: micro ? 'pass' : 'subscription',
+          planId,
+          billing: micro ? micro.billing : billing
+        })
+        if (!sim.ok) {
+          if (sim.status === 402) setBillingSimulation(false)
+          toast(sim.data?.error || 'Paiement requis pour activer cette formule.', 'err')
+          return { ok: false, error: sim.data?.error }
         }
+        serverExp = sim.data?.expires_at || ''
       }
 
-      const days = billing === 'year' ? 365 : 30
-      const periodEnd = new Date(Date.now() + 86400000 * days).toISOString()
+      const durationMs = planId === 'pass_24h'
+        ? 24 * 3_600_000
+        : planId === 'pass_weekend'
+          ? 72 * 3_600_000
+          : (billing === 'year' ? 365 : 30) * 86_400_000
+      const periodEnd = serverExp || new Date(Date.now() + durationMs).toISOString()
       const inv: Invoice | null = amount > 0 ? {
         id: ref,
         date: new Date().toISOString(),
         planId,
-        planName: plan.name,
+        planName: label,
         billing,
         amountXof: 0,
-        provider: `${provider} (simulation)`,
+        provider: `${provider} (découverte)`,
         reference: ref,
         status: 'paid'
       } : null
@@ -908,14 +1124,14 @@ export function Provider({ children }: { children: ReactNode }) {
         ...s,
         plan: planId,
         billing,
-        cancelAtPeriodEnd: false,
+        cancelAtPeriodEnd: Boolean(micro),
         periodEnd,
         invoices: inv ? [inv, ...s.invoices] : s.invoices
       }))
       toast(
         planId === 'free'
           ? 'Formule gratuite activée.'
-          : `Kora ${plan.name} activé gratuitement (simulation) !`,
+          : `Kora ${label} activé gratuitement (mode découverte) !`,
         'ok'
       )
       return { ok: true }

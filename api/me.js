@@ -14,7 +14,7 @@ import {
 const UUID_RE = /^[0-9a-f-]{36}$/i
 const VALID_RATINGS = new Set(['', 'like', 'love', 'no'])
 const VALID_AVATARS = new Set(['gold', 'emerald', 'crimson', 'sahel', 'indigo', 'cream'])
-const PLAN_MAX_PROFILES = { free: 2, premium: 4, family: 6 }
+const PLAN_MAX_PROFILES = { free: 2, pass_24h: 2, pass_weekend: 4, premium: 4, family: 6 }
 
 export default async function handler(req, res) {
   const ctx = await getSessionContext(req, res)
@@ -25,18 +25,22 @@ export default async function handler(req, res) {
   const uid = ctx.user.id
   const action = getQuery(req).get('action') || ''
 
-  // GET pur (aucune écriture en base sur GET — Finding #19)
+  // GET pur
   if (req.method === 'GET' && action === 'sync') {
-    const [acc, prof, list, prog, rat, sub, pay, dev, notif] = await Promise.all([
-      db.from('accounts').select('role,name,country').eq('id', uid).maybeSingle(),
+    const [acc, prof, list, prog, rat, sub, pay, dev, notif, rents, gifts, rems, refCode] = await Promise.all([
+      db.from('accounts').select('role,name,country,referral_code,referred_by').eq('id', uid).maybeSingle(),
       db.from('profiles').select('id,name,avatar,is_kid,pin_hash,subtitle_lang,audio_lang,subtitle_size,autoplay_next').eq('account_id', uid).order('created_at'),
       db.from('my_list').select('profile_id,title_id'),
       db.from('watch_progress').select('profile_id,title_id,episode_id,position_sec'),
       db.from('ratings').select('profile_id,title_id,value'),
       db.from('subscriptions').select('plan_id,status,current_period_end,cancel_at_period_end').eq('account_id', uid).eq('status', 'active').order('id', { ascending: false }).limit(1),
-      db.from('payments').select('id,amount_xof,provider,provider_ref,status,created_at').eq('account_id', uid).order('created_at', { ascending: false }).limit(20),
+      db.from('payments').select('id,amount_xof,provider,provider_ref,status,purchase_kind,target_title_id,gift_code,created_at').eq('account_id', uid).order('created_at', { ascending: false }).limit(20),
       db.from('devices').select('id,name,platform,last_seen_at,revoked_at').eq('account_id', uid).order('last_seen_at', { ascending: false }),
-      db.from('notifications').select('id,title,body,kind,link,read_at,created_at').eq('account_id', uid).order('created_at', { ascending: false }).limit(20).then(r => r, () => ({ data: [] }))
+      db.from('notifications').select('id,title,body,kind,link,read_at,created_at').eq('account_id', uid).order('created_at', { ascending: false }).limit(20).then(r => r, () => ({ data: [] })),
+      db.from('title_rentals').select('id,title_id,amount_xof,expires_at,created_at').eq('account_id', uid).gt('expires_at', new Date().toISOString()).order('expires_at', { ascending: false }).then(r => r, () => ({ data: [] })),
+      db.from('gift_codes').select('code,plan_id,duration_days,amount_xof,recipient_note,status,redeemed_at,created_at').eq('purchaser_id', uid).order('created_at', { ascending: false }).limit(20).then(r => r, () => ({ data: [] })),
+      db.from('premiere_reminders').select('title_id').eq('account_id', uid).then(r => r, () => ({ data: [] })),
+      db.rpc('ensure_referral_code').then(r => r, () => ({ data: null }))
     ])
 
     // Ne jamais renvoyer pin_hash au navigateur : uniquement has_pin (booléen) !
@@ -46,7 +50,10 @@ export default async function handler(req, res) {
     }))
 
     return sendJson(res, 200, {
-      account: acc.data || { role: ctx.role, name: '', country: 'Mali' },
+      account: {
+        ...(acc.data || { role: ctx.role, name: '', country: 'Mali' }),
+        referral_code: acc.data?.referral_code || refCode?.data || ''
+      },
       profiles: safeProfiles,
       my_list: list.data || [],
       watch_progress: prog.data || [],
@@ -54,7 +61,10 @@ export default async function handler(req, res) {
       subscription: sub.data?.[0] || null,
       payments: pay.data || [],
       devices: (dev.data || []).filter(d => !d.revoked_at),
-      notifications: notif?.data || []
+      notifications: notif?.data || [],
+      rentals: rents?.data || [],
+      gift_codes: gifts?.data || [],
+      premiere_reminders: (rems?.data || []).map(x => x.title_id)
     })
   }
 
@@ -248,6 +258,61 @@ export default async function handler(req, res) {
     const { error } = await db.from('reports').insert({ account_id: uid, title_id: titleId, reason, status: 'open' })
     if (error) return safeError(res, 400, 'Impossible d’envoyer le signalement.', error)
     return sendJson(res, 200, { ok: true })
+  }
+
+  if (action === 'redeem-gift') {
+    if (!enforceRateLimit(req, res, 'redeem_gift', 10, 10 * 60_000, uid)) return
+    const code = String(body.code || '').trim()
+    if (!code) return sendJson(res, 400, { error: 'Saisissez votre code cadeau Kora.' })
+    const { data, error } = await db.rpc('redeem_gift_code', { p_code: code })
+    if (error) return safeError(res, 400, 'Impossible d’activer ce code cadeau.', error)
+    if (!data?.ok) return sendJson(res, 400, { error: data?.error || 'Code cadeau invalide.' })
+    return sendJson(res, 200, data)
+  }
+
+  if (action === 'apply-referral') {
+    if (!enforceRateLimit(req, res, 'apply_referral', 8, 10 * 60_000, uid)) return
+    const code = String(body.code || '').trim()
+    if (!code) return sendJson(res, 400, { error: 'Saisissez le code d’invitation de votre proche.' })
+    const { data, error } = await db.rpc('apply_referral_code', { p_code: code })
+    if (error) return safeError(res, 400, 'Impossible de valider cette invitation.', error)
+    if (!data?.ok) return sendJson(res, 400, { error: data?.error || 'Code d’invitation invalide.' })
+    return sendJson(res, 200, data)
+  }
+
+  if (action === 'toggle-reminder') {
+    const titleId = Number(body.titleId)
+    if (!Number.isInteger(titleId) || titleId <= 0) return sendJson(res, 400, { error: 'Titre invalide.' })
+    if (body.remove) {
+      await db.from('premiere_reminders').delete().match({ account_id: uid, title_id: titleId })
+    } else {
+      await db.from('premiere_reminders').upsert({ account_id: uid, title_id: titleId })
+    }
+    return sendJson(res, 200, { ok: true })
+  }
+
+  if (action === 'premiere-react') {
+    if (!enforceRateLimit(req, res, 'premiere_react', 25, 60_000, uid)) return
+    const titleId = Number(body.titleId)
+    const message = String(body.message || '').trim().slice(0, 220)
+    const emoji = String(body.emoji || '').trim().slice(0, 8)
+    const authorName = String(body.authorName || ctx.user.user_metadata?.name || 'Spectateur').trim().slice(0, 40) || 'Spectateur'
+    if (!Number.isInteger(titleId) || titleId <= 0 || (!message && !emoji)) {
+      return sendJson(res, 400, { error: 'Message requis.' })
+    }
+    const { data, error } = await db
+      .from('premiere_reactions')
+      .insert({
+        title_id: titleId,
+        account_id: uid,
+        author_name: authorName,
+        message: message || emoji,
+        emoji: emoji || null
+      })
+      .select('id,author_name,message,emoji,created_at')
+      .single()
+    if (error) return safeError(res, 400, 'Impossible d’envoyer votre réaction.', error)
+    return sendJson(res, 200, { ok: true, reaction: data })
   }
 
   if (action === 'check-simulation') {

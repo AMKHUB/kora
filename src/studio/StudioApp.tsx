@@ -67,9 +67,37 @@ type StudioTitle = {
   backdrop_url: string
   episodes: EpisodeDraft[]
   rights_scope: 'world' | 'mali' | 'west_africa'
-  access_tier: 'free' | 'premium'
+  access_tier: 'free' | 'premium' | 'rent'
+  rental_price_xof?: number | null
+  premiere_at?: string | null
   created_at: string
   channelName?: string
+}
+
+type CreatorTitleStat = {
+  id: number
+  title: string
+  type: string
+  status: string
+  views: number
+  minutes_watched: number
+  likes: number
+  rentals_count: number
+  rental_revenue_xof: number
+  stream_revenue_xof: number
+  total_revenue_xof: number
+}
+
+type CreatorDashboard = {
+  titles: CreatorTitleStat[]
+  total_views: number
+  total_minutes: number
+  rental_revenue_xof: number
+  stream_revenue_xof: number
+  gross_earnings_xof: number
+  paid_out_xof: number
+  pending_payout_xof: number
+  available_balance_xof: number
 }
 
 type PublicCatalogItem = {
@@ -122,6 +150,7 @@ export default function StudioApp() {
   const [tab, setTab] = useState<StudioTab>('browse')
   const [channel, setChannel] = useState<ChannelInfo>(DEFAULT_CHANNEL)
   const [titles, setTitles] = useState<StudioTitle[]>([])
+  const [earnings, setEarnings] = useState<CreatorDashboard | null>(null)
   const [publicItems, setPublicItems] = useState<PublicCatalogItem[]>([])
   const [publicLoading, setPublicLoading] = useState(true)
   const [publicSearch, setPublicSearch] = useState('')
@@ -146,10 +175,11 @@ export default function StudioApp() {
   }
 
   const loadCloudCreatorData = async () => {
-    const r = await apiGet<{ channel: ChannelInfo | null; titles: StudioTitle[] }>('/api/studio?action=data')
+    const r = await apiGet<{ channel: ChannelInfo | null; titles: StudioTitle[]; earnings?: CreatorDashboard | null }>('/api/studio?action=data')
     if (r.ok) {
       if (r.data.channel) setChannel(r.data.channel)
       setTitles(r.data.titles || [])
+      if (r.data.earnings) setEarnings(r.data.earnings)
     }
   }
 
@@ -641,34 +671,82 @@ export default function StudioApp() {
                 <>
                   <div className="page-head">
                     <div>
-                      <h1>Analytique & Revenus Créateurs</h1>
-                      <p className="mu">Suivez vos publications et demandez vos reversements Mobile Money directement depuis Kora Studio.</p>
+                      <h1>Audience & Revenus Créateurs</h1>
+                      <p className="mu">Suivez vos vues certifiées, vos locations Avant-première (70 % reversés) et demandez vos virements Mobile Money.</p>
                     </div>
+                    <button type="button" className="btn" onClick={loadCloudCreatorData}>Actualiser</button>
                   </div>
+
                   <div className="tt-kpi-grid">
                     <div className="tt-kpi">
-                      <span className="tt-kpi-label">Œuvres publiées</span>
-                      <strong className="tt-kpi-val">{publishedCount}</strong>
-                      <span className="tt-kpi-sub">Catalogue actif</span>
+                      <span className="tt-kpi-label">Vues certifiées</span>
+                      <strong className="tt-kpi-val">{(earnings?.total_views ?? 0).toLocaleString('fr-FR')}</strong>
+                      <span className="tt-kpi-sub">{(earnings?.total_minutes ?? 0).toLocaleString('fr-FR')} min regardées</span>
                     </div>
                     <div className="tt-kpi">
-                      <span className="tt-kpi-label">Épisodes disponibles</span>
-                      <strong className="tt-kpi-val">{totalEpisodes}</strong>
-                      <span className="tt-kpi-sub">Disponibles en lecture</span>
+                      <span className="tt-kpi-label">Revenus générés</span>
+                      <strong className="tt-kpi-val">{(earnings?.gross_earnings_xof ?? 0).toLocaleString('fr-FR')} FCFA</strong>
+                      <span className="tt-kpi-sub">
+                        Streaming : {(earnings?.stream_revenue_xof ?? 0).toLocaleString('fr-FR')} · Locations : {(earnings?.rental_revenue_xof ?? 0).toLocaleString('fr-FR')} FCFA
+                      </span>
                     </div>
                     <div className="tt-kpi">
-                      <span className="tt-kpi-label">Partage revenus</span>
-                      <strong className="tt-kpi-val">70 %</strong>
-                      <span className="tt-kpi-sub">Publicité & Premium</span>
+                      <span className="tt-kpi-label">Déjà reversé</span>
+                      <strong className="tt-kpi-val">{(earnings?.paid_out_xof ?? 0).toLocaleString('fr-FR')} FCFA</strong>
+                      <span className="tt-kpi-sub">
+                        {earnings?.pending_payout_xof ? `${earnings.pending_payout_xof.toLocaleString('fr-FR')} FCFA en cours` : 'Mobile Money & Wallet'}
+                      </span>
                     </div>
                     <div className="tt-kpi">
-                      <span className="tt-kpi-label">Versements</span>
-                      <strong className="tt-kpi-val">Mobile Money</strong>
-                      <span className="tt-kpi-sub">Retraits directs</span>
+                      <span className="tt-kpi-label">Solde retirable</span>
+                      <strong className="tt-kpi-val" style={{ color: '#53C462' }}>{(earnings?.available_balance_xof ?? 0).toLocaleString('fr-FR')} FCFA</strong>
+                      <span className="tt-kpi-sub">Part créateur 70 % sur TVOD</span>
                     </div>
                   </div>
 
-                  <CreatorPayoutSection notify={notify} />
+                  <section className="panel" style={{ marginTop: 18 }}>
+                    <div className="panel-head">
+                      <h2>Performance détaillée par œuvre</h2>
+                    </div>
+                    {!earnings?.titles?.length ? (
+                      <p className="mu">Publiez votre première œuvre pour suivre ses vues et ses revenus en temps réel.</p>
+                    ) : (
+                      <div className="tw">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>Œuvre</th>
+                              <th>Statut</th>
+                              <th>Vues</th>
+                              <th>Temps regardé</th>
+                              <th>Appréciations</th>
+                              <th>Locations 48h</th>
+                              <th>Revenus générés</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {earnings.titles.map(row => (
+                              <tr key={row.id}>
+                                <td><strong>{row.title}</strong></td>
+                                <td>
+                                  <span className={row.status === 'published' ? 'pill-ok' : 'pill-spec'}>
+                                    {row.status === 'published' ? 'En ligne' : 'Brouillon'}
+                                  </span>
+                                </td>
+                                <td>{row.views.toLocaleString('fr-FR')}</td>
+                                <td>{row.minutes_watched.toLocaleString('fr-FR')} min</td>
+                                <td>{row.likes.toLocaleString('fr-FR')}</td>
+                                <td>{row.rentals_count.toLocaleString('fr-FR')}</td>
+                                <td><strong>{row.total_revenue_xof.toLocaleString('fr-FR')} FCFA</strong></td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </section>
+
+                  <CreatorPayoutSection notify={notify} onPayoutChange={loadCloudCreatorData} />
                 </>
               )}
             </>
@@ -893,6 +971,11 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   const [status, setStatus] = useState<StudioTitle['status']>(initial?.status || 'published')
   const [rightsScope, setRightsScope] = useState<StudioTitle['rights_scope']>(initial?.rights_scope || 'world')
   const [accessTier, setAccessTier] = useState<StudioTitle['access_tier']>(initial?.access_tier || 'free')
+  const [rentalPriceXof, setRentalPriceXof] = useState(initial?.rental_price_xof ? String(initial.rental_price_xof) : '')
+  const [premiereAt, setPremiereAt] = useState(() => {
+    if (!initial?.premiere_at) return ''
+    try { return new Date(initial.premiere_at).toISOString().slice(0, 16) } catch { return '' }
+  })
 
   const [posterUrl, setPosterUrl] = useState(initial?.poster_url || '')
   const [posterFile, setPosterFile] = useState<File | null>(null)
@@ -1146,6 +1229,8 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         status,
         rights_scope: rightsScope,
         access_tier: accessTier,
+        rental_price_xof: rentalPriceXof.trim() ? (+rentalPriceXof || null) : (accessTier === 'rent' ? 1000 : null),
+        premiere_at: premiereAt.trim() || null,
         poster_url: finalPoster,
         backdrop_url: finalBackdrop,
         episodes: epPayloads,
@@ -1566,11 +1651,32 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
                     <option value="mali">Mali uniquement</option>
                   </Select>
                 </label>
-                <label>Modèle d’accès
+                <label>Modèle d’accès & Monétisation
                   <Select value={accessTier} onChange={e => setAccessTier(e.target.value as any)}>
-                    <option value="free">Gratuit avec publicité (partage revenus pub)</option>
-                    <option value="premium">Réservé Kora Premium & Famille</option>
+                    <option value="free">Gratuit avec publicité (revenus streaming)</option>
+                    <option value="premium">Inclus dans Kora Premium & Pass</option>
+                    <option value="rent">Avant-première à la séance (Location 48h · 70 % reversés)</option>
                   </Select>
+                </label>
+              </div>
+
+              <div className="inline">
+                <label>Prix location 48h en FCFA (facultatif)
+                  <input
+                    className="field"
+                    inputMode="numeric"
+                    value={rentalPriceXof}
+                    onChange={e => setRentalPriceXof(e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder={accessTier === 'rent' ? '1000' : 'Ex. 500 FCFA hors abonnement'}
+                  />
+                </label>
+                <label>Date d’avant-première événementielle (facultatif)
+                  <input
+                    className="field"
+                    type="datetime-local"
+                    value={premiereAt}
+                    onChange={e => setPremiereAt(e.target.value)}
+                  />
                 </label>
               </div>
 
@@ -1631,7 +1737,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   )
 }
 
-function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void }) {
+function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void; onPayoutChange?: () => void }) {
   const [countryIso, setCountryIso] = useState('ML')
   const [payoutMode, setPayoutMode] = useState<'direct' | 'wallet'>('direct')
   const [topUpWallet, setTopUpWallet] = useState<1 | 0>(1)
@@ -1677,6 +1783,7 @@ function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 
     )
     notify('Demande de retrait initiée !', 'ok')
     loadPayouts()
+    onPayoutChange?.()
   }
 
   const verifyOne = async (txId: string) => {
@@ -1690,6 +1797,7 @@ function CreatorPayoutSection({ notify }: { notify: (msg: string, kind?: 'ok' | 
     const label = r.data.status === 'SUCCESS' ? 'Validé' : r.data.status === 'FAILED' ? 'Refusé' : 'En cours'
     notify(`Statut du retrait : ${label}`, r.data.status === 'SUCCESS' ? 'ok' : 'info')
     loadPayouts()
+    onPayoutChange?.()
   }
 
   return (

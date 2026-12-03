@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { Provider, useApp } from './store'
 import { BrandLogo, Icon, MaintenancePage, ProfileAvatar, ToastHost } from './ui'
 import { Detail, Home, MyList, NotFound, Profile, Search, Settings, Subscription } from './pages'
+import { InstallGuideModal, ShortsFeed } from './extras'
 import { Privacy, Terms } from './legal'
 import { Auth, AuthRequiredGate, EmailConfirmPage, ResetPasswordPage } from './auth'
 
@@ -21,17 +22,20 @@ function useRoute() {
 
 const TOP_LINKS: [string, string, string][] = [
   ['', 'Accueil', '#/'],
-  ['explorer', 'Explorer', '#/explorer']
+  ['explorer', 'Explorer', '#/explorer'],
+  ['extraits', 'Extraits', '#/extraits']
 ]
 
 const MOBILE_PUBLIC: [string, string, string][] = [
   ['', 'Accueil', 'home'],
+  ['extraits', 'Extraits', 'reels'],
   ['explorer', 'Explorer', 'search'],
   ['connexion', 'Connexion', 'user']
 ]
 
 const MOBILE_MEMBER: [string, string, string][] = [
   ['', 'Accueil', 'home'],
+  ['extraits', 'Extraits', 'reels'],
   ['explorer', 'Explorer', 'search'],
   ['ma-liste', 'Ma liste', 'list'],
   ['profil', 'Profil', 'user']
@@ -62,11 +66,11 @@ function Consent() {
 
 function TopNav() {
   const { seg, q } = useRoute()
-  const { session, profile, role, unreadCount, isPremium, st, setTheme } = useApp()
+  const { session, profile, role, unreadCount, isPremium, st, setTheme, installPromptAvailable, triggerInstallApp } = useApp()
   const [scrolled, setScrolled] = useState(false)
+  const [iosGuideOpen, setIosGuideOpen] = useState(false)
   const cur = seg[0] || ''
   const isExploreRoute = cur === 'explorer' || cur === 'recherche' || cur === 'categories'
-  const activeType = q.get('type') || (cur === 'categories' && seg[1] === 'type' ? seg[2] || '' : '')
 
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 24)
@@ -82,6 +86,7 @@ function TopNav() {
   const isTopActive = (key: string) => {
     if (key === '') return cur === ''
     if (key === 'explorer') return isExploreRoute
+    if (key === 'extraits') return cur === 'extraits'
     return false
   }
 
@@ -119,6 +124,21 @@ function TopNav() {
         </div>
 
         <div className="topbar-right">
+          {installPromptAvailable && (
+            <button
+              type="button"
+              className="topbar-pill"
+              onClick={async () => {
+                const r = await triggerInstallApp()
+                if (r === 'ios-guide') setIosGuideOpen(true)
+              }}
+              title="Installer l’application Kora sur cet appareil"
+            >
+              <Icon n="down" s={15} />
+              <span>Installer l’app</span>
+            </button>
+          )}
+
           {session && (
             <a className="topbar-pill" href="#/abonnement">
               <Icon n="crown" s={15} />
@@ -180,6 +200,7 @@ function TopNav() {
           )
         })}
       </nav>
+      <InstallGuideModal open={iosGuideOpen} onClose={() => setIosGuideOpen(false)} />
     </>
   )
 }
@@ -220,6 +241,7 @@ function Routes() {
 
   switch (a) {
     case undefined: return <Home />
+    case 'extraits': return <ShortsFeed />
     case 'explorer':
     case 'recherche':
     case 'categories':

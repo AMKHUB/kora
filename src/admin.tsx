@@ -44,7 +44,7 @@ export function Admin({ q }: { q: URLSearchParams }) {
   }
 
   const tabs: [string, string][] = role === 'admin'
-    ? [['stats', 'Pilotage & Métriques'], ['ads', 'Publicités'], ['titles', 'Métadonnées catalogue'], ['import', 'Import & Catalogue libre'], ['rights', 'Droits par pays'], ['users', 'Comptes & Rôles'], ['reports', 'Signalements']]
+    ? [['stats', 'Pilotage & Métriques'], ['ads', 'Publicités'], ['vouchers', 'Cartes & Codes prépayés'], ['titles', 'Métadonnées catalogue'], ['import', 'Import & Catalogue libre'], ['rights', 'Droits par pays'], ['users', 'Comptes & Rôles'], ['reports', 'Signalements']]
     : [['reports', 'Signalements']]
   const defaultTab = role === 'admin' ? 'stats' : 'reports'
   const tab = tabs.some(([k]) => k === q.get('t')) ? (q.get('t') as string) : defaultTab
@@ -72,6 +72,7 @@ export function Admin({ q }: { q: URLSearchParams }) {
 
       {tab === 'stats' && <Stats />}
       {tab === 'ads' && <AdsManager />}
+      {tab === 'vouchers' && <VouchersManager />}
       {tab === 'titles' && (id && id !== 'new' ? <MetadataEditor key={id} id={id} /> : <List />)}
       {tab === 'import' && <CatalogImporter />}
       {tab === 'rights' && <RightsManager />}
@@ -463,6 +464,143 @@ function RightsManager() {
   )
 }
 
+function VouchersManager() {
+  const { toast } = useApp()
+  const [rows, setRows] = useState<any[]>([])
+  const [planId, setPlanId] = useState('premium')
+  const [days, setDays] = useState('30')
+  const [count, setCount] = useState('10')
+  const [amountXof, setAmountXof] = useState('2500')
+  const [batchLabel, setBatchLabel] = useState('Lot kiosques / Campus Bamako')
+  const [lastBatch, setLastBatch] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+
+  const load = async () => {
+    const r = await apiGet<{ rows: any[] }>('/api/admin?action=gift-codes')
+    if (r.ok) setRows(r.data.rows || [])
+  }
+  useEffect(() => { load() }, [])
+
+  const generate = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    const r = await apiPost<{ codes?: string[] }>('/api/admin?action=generate-gift-codes', {
+      plan_id: planId,
+      duration_days: +days || 30,
+      count: +count || 5,
+      amount_xof: +amountXof || 0,
+      batch_label: batchLabel
+    })
+    setBusy(false)
+    if (!r.ok) {
+      toast(r.data.error || 'Génération impossible.', 'err')
+      return
+    }
+    const generated = r.data.codes || []
+    setLastBatch(generated)
+    toast(`${generated.length} code(s) Kora généré(s) !`, 'ok')
+    load()
+  }
+
+  const revoke = async (id: number) => {
+    const r = await apiPost('/api/admin?action=revoke-gift-code', { id })
+    if (r.ok) {
+      toast('Code désactivé.', 'info')
+      load()
+    }
+  }
+
+  return (
+    <div className="admin-dash">
+      <section className="panel form" style={{ maxWidth: 'none' }}>
+        <div>
+          <h2>Générateur de Cartes prépayées & Codes Kora</h2>
+          <p className="mu">Créez des lots de codes d’activation (`KORA-XXXX-XXXX`) vendables en boutique, sur les campus ou distribués lors d’événements.</p>
+        </div>
+
+        <form className="form" style={{ maxWidth: 'none' }} onSubmit={generate}>
+          <div className="inline">
+            <label>Formule débloquée
+              <Select value={planId} onChange={e => {
+                const v = e.target.value
+                setPlanId(v)
+                if (v === 'pass_24h') { setDays('1'); setAmountXof('200') }
+                else if (v === 'pass_weekend') { setDays('3'); setAmountXof('500') }
+                else if (v === 'family') { setDays('30'); setAmountXof('4500') }
+                else { setDays('30'); setAmountXof('2500') }
+              }}>
+                <option value="pass_24h">Pass 24h (200 FCFA)</option>
+                <option value="pass_weekend">Pass Week-end 72h (500 FCFA)</option>
+                <option value="premium">Kora Premium</option>
+                <option value="family">Famille & Cinéma</option>
+              </Select>
+            </label>
+            <label>Durée (jours)
+              <input className="field narrow" inputMode="numeric" value={days} onChange={e => setDays(e.target.value)} />
+            </label>
+            <label>Nombre de codes (1 à 50)
+              <input className="field narrow" inputMode="numeric" value={count} onChange={e => setCount(e.target.value)} />
+            </label>
+            <label>Valeur unitaire (FCFA)
+              <input className="field narrow" inputMode="numeric" value={amountXof} onChange={e => setAmountXof(e.target.value)} />
+            </label>
+          </div>
+          <label>Nom du lot / partenaire
+            <input className="field" value={batchLabel} onChange={e => setBatchLabel(e.target.value)} placeholder="Ex. Partenariat Campus Badalabougou" />
+          </label>
+          <div className="btns flush">
+            <button type="submit" className="btn p" disabled={busy}>
+              <Icon n="gift" s={17} />
+              {busy ? 'Génération…' : `Générer ${count} code(s)`}
+            </button>
+            {lastBatch.length > 0 && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  navigator.clipboard?.writeText(lastBatch.join('\n')).then(
+                    () => toast('Lot copié dans le presse-papiers !', 'ok'),
+                    () => {}
+                  )
+                }}
+              >
+                Copier tout le lot ({lastBatch.length})
+              </button>
+            )}
+          </div>
+        </form>
+
+        {lastBatch.length > 0 && (
+          <pre className="status-box" style={{ whiteSpace: 'pre-wrap', fontFamily: 'monospace' }}>
+            {lastBatch.join('   ·   ')}
+          </pre>
+        )}
+      </section>
+
+      <section className="panel">
+        <h2>Codes générés & Cartes cadeaux ({rows.length})</h2>
+        <Table
+          head={['Code', 'Formule', 'Durée', 'Valeur', 'Note / Lot', 'Statut', 'Action']}
+          rows={rows.map(r => [
+            <code key={r.code}>{r.code}</code>,
+            r.plan_id,
+            `${r.duration_days} j`,
+            `${num(r.amount_xof)} FCFA`,
+            r.recipient_note || '—',
+            <span className={r.status === 'active' ? 'pill-ok' : r.status === 'redeemed' ? 'pill-spec' : 'pill-accent'}>
+              {r.status === 'active' ? 'Actif' : r.status === 'redeemed' ? 'Utilisé' : r.status}
+            </span>,
+            r.status === 'active'
+              ? <button type="button" className="lnk" onClick={() => revoke(r.id)}>Désactiver</button>
+              : '—'
+          ])}
+          empty="Aucun code généré pour le moment."
+        />
+      </section>
+    </div>
+  )
+}
+
 function UsersManager() {
   const { toast } = useApp()
   const [rows, setRows] = useState<any[]>([])
@@ -589,12 +727,15 @@ type F = {
   title: string; type: string; year: string; duration_min: string; country: string; original_language: string; age_rating: string
   synopsis_short: string; synopsis_long: string
   status: string; is_trending: boolean; is_new: boolean; is_exclusive: boolean; available_from: string; available_until: string
+  rental_price_xof: string; premiere_at: string; clip_url: string
   poster_url: string; backdrop_url: string
 }
 const blank = (): F => ({
   title: '', type: 'series', year: String(new Date().getFullYear()), duration_min: '45',
   country: 'Mali', original_language: 'fr', age_rating: 'Tous', synopsis_short: '', synopsis_long: '', status: 'published',
-  is_trending: false, is_new: true, is_exclusive: false, available_from: '', available_until: '', poster_url: '', backdrop_url: ''
+  is_trending: false, is_new: true, is_exclusive: false, available_from: '', available_until: '',
+  rental_price_xof: '', premiere_at: '', clip_url: '',
+  poster_url: '', backdrop_url: ''
 })
 
 function MetadataEditor({ id }: { id: string }) {
@@ -624,7 +765,11 @@ function MetadataEditor({ id }: { id: string }) {
       setF({
         title: t.title, type: t.type, year: String(t.year ?? ''), duration_min: String(t.duration_min ?? ''), country: t.country, original_language: t.original_language || 'fr', age_rating: t.age_rating,
         synopsis_short: t.synopsis_short || '', synopsis_long: t.synopsis_long || '', status: t.status, is_trending: t.is_trending, is_new: t.is_new, is_exclusive: t.is_exclusive,
-        available_from: t.available_from || '', available_until: t.available_until || '', poster_url: t.poster_url || '', backdrop_url: t.backdrop_url || ''
+        available_from: t.available_from || '', available_until: t.available_until || '',
+        rental_price_xof: t.rental_price_xof ? String(t.rental_price_xof) : '',
+        premiere_at: t.premiere_at ? new Date(t.premiere_at).toISOString().slice(0, 16) : '',
+        clip_url: t.clip_url || '',
+        poster_url: t.poster_url || '', backdrop_url: t.backdrop_url || ''
       })
       setSel((t.title_genres || []).map((x: any) => x.genre_id))
       setDir((t.title_people || []).filter((x: any) => x.role === 'director').map((x: any) => x.people?.name).filter(Boolean).join(', '))
@@ -762,6 +907,11 @@ function MetadataEditor({ id }: { id: string }) {
         {chk('is_trending', 'Tendance')}{chk('is_new', 'Nouveau')}{chk('is_exclusive', 'Exclusif')}
         <label>Disponible du<input className="field narrow" type="date" value={f.available_from} onChange={e => up('available_from', e.target.value)} /></label>
         <label>jusqu’au<input className="field narrow" type="date" value={f.available_until} onChange={e => up('available_until', e.target.value)} /></label>
+      </div>
+      <div className="inline">
+        <label>Prix location 48h (FCFA)<input className="field narrow" inputMode="numeric" value={f.rental_price_xof} onChange={e => up('rental_price_xof', e.target.value.replace(/[^\d]/g, ''))} placeholder="Ex. 500" /></label>
+        <label>Avant-première programmée<input className="field" type="datetime-local" value={f.premiere_at} onChange={e => up('premiere_at', e.target.value)} /></label>
+        <label>URL Extrait vertical (MP4 HTTPS)<input className="field" value={f.clip_url} onChange={e => up('clip_url', e.target.value)} placeholder="https://..." /></label>
       </div>
       <div className="btns">
         <button type="button" className="btn p" disabled={busy} onClick={save}>

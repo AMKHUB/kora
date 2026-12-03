@@ -41,11 +41,11 @@ export default async function handler(req, res) {
         .order('id', { ascending: false })
         .limit(1)
       const sub = subs?.[0]
-      const validPlan = sub && (sub.plan_id === 'premium' || sub.plan_id === 'family')
+      const validPlan = sub && (sub.plan_id === 'premium' || sub.plan_id === 'family' || sub.plan_id === 'pass_weekend')
       const notExpired = !sub?.current_period_end || new Date(sub.current_period_end).getTime() > Date.now()
       if (!validPlan || !notExpired) {
         return sendJson(res, 402, {
-          error: 'Le téléchargement hors connexion est réservé aux abonnés Kora Premium et Famille.'
+          error: 'Le téléchargement hors connexion est réservé aux formules Kora Premium, Famille et Pass Week-end.'
         })
       }
     }

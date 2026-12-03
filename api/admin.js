@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import {
   assertCsrf,
   enforceRateLimit,
@@ -24,6 +25,16 @@ import {
 
 const UUID_RE = /^[0-9a-f-]{36}$/i
 const VALID_ROLES = new Set(['user', 'moderator', 'admin'])
+const GIFT_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+
+function makeAdminGiftCode() {
+  const bytes = crypto.randomBytes(8)
+  let a = ''
+  let b = ''
+  for (let i = 0; i < 4; i++) a += GIFT_ALPHABET[bytes[i] % GIFT_ALPHABET.length]
+  for (let i = 4; i < 8; i++) b += GIFT_ALPHABET[bytes[i] % GIFT_ALPHABET.length]
+  return `KORA-${a}-${b}`
+}
 const names = s => [...new Set(String(s || '').split(',').map(x => x.trim().slice(0, 80)).filter(Boolean))].slice(0, 20)
 
 async function peopleIds(db, list) {
@@ -148,6 +159,16 @@ export default async function handler(req, res) {
       }
     }
 
+    if (action === 'gift-codes') {
+      const { data, error } = await db
+        .from('gift_codes')
+        .select('id,code,plan_id,duration_days,amount_xof,recipient_note,status,redeemed_at,created_at')
+        .order('id', { ascending: false })
+        .limit(100)
+      if (error) return safeError(res, 400, 'Impossible de charger les codes prépayés.', error)
+      return sendJson(res, 200, { rows: data || [] })
+    }
+
     return sendJson(res, 400, { error: 'Action inconnue.' })
   }
 
@@ -170,6 +191,44 @@ export default async function handler(req, res) {
     await logAudit(db, uid, `platform_settings:sim=${patch.billing_simulation ?? 'unchanged'}:maint=${patch.maintenance_mode ?? 'unchanged'}`, 'platform_settings', 1)
     const ps = await getPlatformSettings()
     return sendJson(res, 200, { ok: true, platformSettings: ps })
+  }
+
+  if (action === 'generate-gift-codes') {
+    const planId = ['pass_24h', 'pass_weekend', 'premium', 'family'].includes(body.plan_id) ? body.plan_id : 'premium'
+    const durationDays = Math.max(1, Math.min(365, Number(body.duration_days) || 30))
+    const count = Math.max(1, Math.min(50, Number(body.count) || 5))
+    const amountXof = Math.max(0, Math.round(Number(body.amount_xof) || 0))
+    const batchLabel = String(body.batch_label || 'Carte prépayée Kora').trim().slice(0, 120)
+
+    const rows = []
+    const used = new Set()
+    while (rows.length < count) {
+      const code = makeAdminGiftCode()
+      if (used.has(code)) continue
+      used.add(code)
+      rows.push({
+        code,
+        plan_id: planId,
+        duration_days: durationDays,
+        amount_xof: amountXof,
+        purchaser_id: uid,
+        recipient_note: batchLabel,
+        status: 'active'
+      })
+    }
+
+    const { data, error } = await db.from('gift_codes').insert(rows).select('code,plan_id,duration_days')
+    if (error) return safeError(res, 400, 'Impossible de générer ce lot de codes.', error)
+    await logAudit(db, uid, `gen_gift_codes:${count}:${planId}`, 'gift_codes', count)
+    return sendJson(res, 200, { ok: true, codes: (data || []).map(x => x.code) })
+  }
+
+  if (action === 'revoke-gift-code') {
+    const id = Number(body.id)
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Identifiant invalide.' })
+    const { error } = await db.from('gift_codes').update({ status: 'revoked' }).eq('id', id).eq('status', 'active')
+    if (error) return safeError(res, 400, 'Impossible de révoquer ce code.', error)
+    return sendJson(res, 200, { ok: true })
   }
 
   if (action === 'close-report') {
@@ -321,6 +380,9 @@ export default async function handler(req, res) {
       is_exclusive: !!f.is_exclusive,
       available_from: f.available_from || null,
       available_until: f.available_until || null,
+      rental_price_xof: f.rental_price_xof && Number(f.rental_price_xof) > 0 ? Math.round(Number(f.rental_price_xof)) : null,
+      premiere_at: f.premiere_at ? new Date(String(f.premiere_at)).toISOString() : null,
+      clip_url: f.clip_url && isSafeMediaUrl(f.clip_url) ? String(f.clip_url).trim() : null,
       poster_url: posterUrl || null,
       backdrop_url: backdropUrl || null,
       updated_at: new Date().toISOString()

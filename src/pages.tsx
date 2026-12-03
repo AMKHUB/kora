@@ -1,7 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { AVATARS, Episode, Item, PLANS, PlanId, Profile as ProfileType, ThemeMode, useApp } from './store'
+import { AVATARS, BillingCycle, Episode, Item, MICRO_PASSES, PLANS, PlanId, Profile as ProfileType, ThemeMode, useApp } from './store'
 import { BrandLogo, Card, Icon, Meta, Modal, PinModal, Poster, ProfileAvatar, Row, Select } from './ui'
 import { AccountBox, AccountSummary } from './auth'
+import {
+  buildShareLink,
+  GiftAndReferralSection,
+  InstallGuideModal,
+  PremiereEventBox,
+  RentalCheckoutModal,
+  shareTitleOnWhatsApp
+} from './extras'
 import {
   checkPaymentStatus,
   LIGDICASH_COUNTRIES,
@@ -64,7 +72,7 @@ export function DownloadButton({
   episodeTitle?: string
   compact?: boolean
 }) {
-  const { session, isPremium, role, st, toast, requireAuth } = useApp()
+  const { session, canDownload, st, toast, requireAuth } = useApp()
   const { records, jobs } = useOfflineDownloads(session?.user.id)
   const dlKey = buildDownloadKey(item.id, seasonNum, episodeNum)
   const job = jobs.find(j => j.downloadKey === dlKey)
@@ -108,8 +116,8 @@ export function DownloadButton({
 
   const handleDownload = async () => {
     if (!requireAuth('télécharger un titre hors connexion')) return
-    if (!isPremium && role !== 'admin') {
-      toast('Le téléchargement hors connexion est inclus dans Kora Premium et Famille.', 'info')
+    if (!canDownload) {
+      toast('Le téléchargement hors connexion est inclus dès le Pass Week-end (500 FCFA) ou Kora Premium.', 'info')
       location.hash = '#/abonnement'
       return
     }
@@ -839,10 +847,11 @@ export function MyList({ q }: { q?: URLSearchParams }) {
    FICHE DÉTAILLÉE — Film, Série, Documentaire, Court-métrage
    ============================================================================ */
 export function Detail({ id }: { id: number }) {
-  const { byId, items, profile, rate, toast, submitReport, session, requireAuth } = useApp()
+  const { byId, items, profile, rate, toast, submitReport, session, isPremium, hasRental, requireAuth } = useApp()
   const it = byId(id)
   const [season, setSeason] = useState(1)
   const [reportOpen, setReportOpen] = useState(false)
+  const [rentOpen, setRentOpen] = useState(false)
   const [reason, setReason] = useState('Problème de lecture vidéo ou audio')
   const [details, setDetails] = useState('')
   const [sending, setSending] = useState(false)
@@ -850,6 +859,11 @@ export function Detail({ id }: { id: number }) {
   useEffect(() => { setSeason(1) }, [id])
 
   if (!it) return <p className="page mu">Chargement de la fiche…</p>
+
+  const rented = hasRental(it.id)
+  const showRentalOption = Boolean(it.rentalPriceXof && it.rentalPriceXof > 0) || (!isPremium && Boolean(it.isExclusive))
+  const rentalPrice = it.rentalPriceXof && it.rentalPriceXof > 0 ? it.rentalPriceXof : 500
+  const upcomingPremiere = Boolean(it.premiereAt && new Date(it.premiereAt).getTime() > Date.now())
 
   const sim = items.filter(i => i.id !== id && i.genres.some(g => it.genres.includes(g))).map(i => i.id)
   const dir = items.filter(i => i.id !== id && i.director && i.director === it.director).map(i => i.id)
@@ -862,13 +876,13 @@ export function Detail({ id }: { id: number }) {
     : []
 
   const share = async () => {
-    const url = location.href
+    const shareUrl = buildShareLink(it.id)
     if (navigator.share) {
-      try { await navigator.share({ title: `${it.title} sur Kora`, text: it.synopsis, url }); return } catch { /* annulé */ }
+      try { await navigator.share({ title: `${it.title} sur Kora`, text: it.synopsis, url: shareUrl }); return } catch { /* annulé */ }
     }
     try {
-      await navigator.clipboard.writeText(url)
-      toast('Lien copié dans le presse-papiers.', 'ok')
+      await navigator.clipboard.writeText(shareUrl)
+      toast('Lien avec aperçu affiche copié !', 'ok')
     } catch {
       toast('Partage indisponible sur ce navigateur.', 'info')
     }
@@ -914,12 +928,27 @@ export function Detail({ id }: { id: number }) {
         )}
 
         <div className="btns">
-          <a className="btn p" href={session ? (it.seasons ? `#/lire/${id}?s=${season}&e=1` : `#/lire/${id}`) : '#/connexion'}>
-            <Icon n={session ? 'play' : 'lock'} s={18} />
-            {!session ? 'Se connecter pour lire' : savedPos > 30 ? 'Reprendre la lecture' : 'Lire'}
-          </a>
+          {upcomingPremiere ? (
+            <a className="btn p" href={session ? `#/lire/${id}?t=1` : '#/connexion'}>
+              <Icon n="calendar" s={18} />
+              Avant-première à venir · Voir la bande-annonce
+            </a>
+          ) : (
+            <a className="btn p" href={session ? (it.seasons ? `#/lire/${id}?s=${season}&e=1` : `#/lire/${id}`) : '#/connexion'}>
+              <Icon n={session ? 'play' : 'lock'} s={18} />
+              {!session ? 'Se connecter pour lire' : savedPos > 30 ? 'Reprendre la lecture' : 'Lire'}
+            </a>
+          )}
           <a className="btn" href={session ? `#/lire/${id}?t=1` : '#/connexion'}><Icon n="film" s={18} />Bande-annonce</a>
-          {it.seasons ? (
+          {rented ? (
+            <span className="pill-ok" style={{ padding: '9px 14px' }}>Location 48h active</span>
+          ) : showRentalOption ? (
+            <button type="button" className="btn" onClick={() => { if (requireAuth('louer ce titre')) setRentOpen(true) }}>
+              <Icon n="card" s={18} />
+              Louer 48h · {rentalPrice.toLocaleString('fr-FR')} FCFA
+            </button>
+          ) : null}
+          {!upcomingPremiere && (it.seasons ? (
             <DownloadButton
               item={it}
               seasonNum={season}
@@ -929,11 +958,18 @@ export function Detail({ id }: { id: number }) {
             />
           ) : (
             <DownloadButton item={it} />
-          )}
+          ))}
           <ListBtn id={id} />
-          <button type="button" className="btn" onClick={share}><Icon n="share" s={18} />Partager</button>
+          <button type="button" className="btn wa-btn" onClick={() => shareTitleOnWhatsApp(it)}>
+            <Icon n="whatsapp" s={18} />
+            WhatsApp
+          </button>
+          <button type="button" className="btn" onClick={share}><Icon n="share" s={18} />Lien</button>
           <button type="button" className="btn" onClick={() => { if (requireAuth('signaler un contenu')) setReportOpen(true) }}><Icon n="flag" s={18} />Signaler</button>
         </div>
+
+        <PremiereEventBox item={it} />
+        <RentalCheckoutModal item={it} open={rentOpen} onClose={() => setRentOpen(false)} />
 
         {!session && (
           <p className="mu small-note">
@@ -1594,6 +1630,28 @@ export function Settings() {
 
                 <div className="cr-row">
                   <div className="cr-row-left">
+                    <span className="cr-row-icon"><Icon n="zap" s={18} /></span>
+                    <div className="cr-row-text">
+                      <strong>Mode Économie de forfait mobile</strong>
+                      <small className="mu">Plafonne le streaming en 360p/480p pour consommer jusqu’à 4× moins de Mo en 3G/4G</small>
+                    </div>
+                  </div>
+                  <div className="cr-row-ctrl">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(st.dataSaver)}
+                      className={'cr-switch' + (st.dataSaver ? ' on' : '')}
+                      onClick={() => set({ dataSaver: !st.dataSaver })}
+                      aria-label="Mode Économie de forfait mobile"
+                    >
+                      <span />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="cr-row">
+                  <div className="cr-row-left">
                     <span className="cr-row-icon"><Icon n="play" s={18} /></span>
                     <div className="cr-row-text">
                       <strong>Lecture automatique de l’épisode suivant</strong>
@@ -1767,8 +1825,8 @@ export function Settings() {
 const PENDING_TX_KEY = 'kora-pending-ligdicash'
 
 type PendingPaymentState = {
-  planId: 'premium' | 'family'
-  billing: 'month' | 'year'
+  planId: 'pass_24h' | 'pass_weekend' | 'premium' | 'family'
+  billing: BillingCycle
   providerLabel: string
   txId: string
   paymentUrl?: string
@@ -1776,8 +1834,8 @@ type PendingPaymentState = {
 }
 
 export function Subscription() {
-  const { st, subscribePlan, applyVerifiedSubscription, cancelSubscription, billingSimulation, toast } = useApp()
-  const [billing, setBilling] = useState<'month' | 'year'>(st.billing || 'month')
+  const { st, subscribePlan, applyVerifiedSubscription, cancelSubscription, billingSimulation } = useApp()
+  const [billing, setBilling] = useState<'month' | 'year'>(st.billing === 'year' ? 'year' : 'month')
   const [checkoutPlan, setCheckoutPlan] = useState<PlanId | null>(null)
   const [countryIso, setCountryIso] = useState('ML')
   const [networkCode, setNetworkCode] = useState('orange_ml')
@@ -1797,8 +1855,29 @@ export function Subscription() {
   const [payInfo, setPayInfo] = useState('')
   const [busy, setBusy] = useState(false)
 
-  const selected = PLANS.find(p => p.id === checkoutPlan)
-  const currentPlan = PLANS.find(p => p.id === st.plan) || PLANS[0]
+  const selectedMicro = MICRO_PASSES.find(m => m.id === checkoutPlan)
+  const selectedPlanObj = PLANS.find(p => p.id === checkoutPlan)
+  const selected = selectedMicro
+    ? {
+        id: selectedMicro.id as PlanId,
+        name: selectedMicro.name,
+        priceMonth: selectedMicro.priceXof,
+        priceYear: selectedMicro.priceXof,
+        effectiveBilling: selectedMicro.billing as BillingCycle
+      }
+    : selectedPlanObj
+      ? {
+          id: selectedPlanObj.id,
+          name: selectedPlanObj.name,
+          priceMonth: selectedPlanObj.priceMonth,
+          priceYear: selectedPlanObj.priceYear,
+          effectiveBilling: billing as BillingCycle
+        }
+      : null
+  const currentMicro = MICRO_PASSES.find(m => m.id === st.plan)
+  const currentPlan = currentMicro
+    ? { id: currentMicro.id as PlanId, name: currentMicro.name }
+    : (PLANS.find(p => p.id === st.plan) || PLANS[0])
   const activeCountry = LIGDICASH_COUNTRIES.find(c => c.iso === countryIso) || LIGDICASH_COUNTRIES[0]
   const activeNet = activeCountry.networks.find(n => n.code === networkCode) || activeCountry.networks[0]
   const isWalletNet = flowMode === 'direct' && Boolean(activeNet?.isWallet)
@@ -1862,7 +1941,8 @@ export function Subscription() {
 
   const activateFreeSimulation = async (planId: PlanId) => {
     setBusy(true)
-    await subscribePlan(planId, billing, 'Activation gratuite')
+    const micro = MICRO_PASSES.find(m => m.id === planId)
+    await subscribePlan(planId, micro ? micro.billing : billing, 'Activation gratuite')
     setBusy(false)
   }
 
@@ -1875,14 +1955,15 @@ export function Subscription() {
   }
 
   const handleRequestWalletOtp = async () => {
-    if (!checkoutPlan || checkoutPlan === 'free' || !payInput.trim()) {
+    if (!selected || selected.id === 'free' || !payInput.trim()) {
       setPayErr('Saisissez d’abord votre numéro Mobile Money.')
       return
     }
     setBusy(true); setPayErr(''); setPayInfo('')
     const res = await requestLigdicashWalletOtp({
-      planId: checkoutPlan,
-      billing,
+      purchaseKind: selectedMicro ? 'pass' : 'subscription',
+      planId: selected.id as any,
+      billing: selected.effectiveBilling,
       customerRef: payInput.trim(),
       countryIso
     })
@@ -1897,11 +1978,11 @@ export function Subscription() {
 
   const confirmPayment = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!checkoutPlan || checkoutPlan === 'free') return
+    if (!selected || selected.id === 'free') return
     setBusy(true); setPayErr(''); setPayInfo('')
 
     if (billingSimulation) {
-      const simRes = await subscribePlan(checkoutPlan, billing, activeNet?.label || 'Simulation', payInput)
+      const simRes = await subscribePlan(selected.id, selected.effectiveBilling, activeNet?.label || 'Simulation', payInput)
       setBusy(false)
       if (simRes.ok) {
         setCheckoutPlan(null)
@@ -1916,8 +1997,9 @@ export function Subscription() {
     const providerLabel = flow === 'redirect' ? 'Paiement Mobile Money' : (activeNet?.label || 'Mobile Money')
 
     const res = await processPaymentCheckout({
-      planId: checkoutPlan,
-      billing,
+      purchaseKind: selectedMicro ? 'pass' : 'subscription',
+      planId: selected.id as any,
+      billing: selected.effectiveBilling,
       provider: activeNet?.provider || 'Mobile Money',
       customerRef: flow === 'redirect' ? '' : payInput.trim(),
       countryIso,
@@ -1934,8 +2016,8 @@ export function Subscription() {
     }
 
     const nextPending: PendingPaymentState = {
-      planId: checkoutPlan,
-      billing,
+      planId: selected.id as any,
+      billing: selected.effectiveBilling,
       providerLabel,
       txId: res.txId,
       paymentUrl: res.paymentUrl,
@@ -2051,6 +2133,49 @@ export function Subscription() {
         </section>
       )}
 
+      {/* Micro-forfaits Express : Pass 24h & Pass Week-end */}
+      <section className="micro-pass-section">
+        <div className="row-head">
+          <div>
+            <h2><Icon n="zap" s={19} /> Pass Express sans engagement</h2>
+            <p className="mu">Débloquez Kora pour une soirée ou tout le week-end par Mobile Money, sans renouvellement automatique.</p>
+          </div>
+        </div>
+        <div className="micro-pass-grid">
+          {MICRO_PASSES.map(mp => {
+            const isCurrent = st.plan === mp.id
+            return (
+              <article key={mp.id} className={'micro-pass-card' + (isCurrent ? ' current' : '')}>
+                <div className="micro-pass-top">
+                  <div>
+                    <span className="pill-accent">{mp.durationLabel}</span>
+                    <h3>{mp.name}</h3>
+                    <p className="mu">{mp.tagline}</p>
+                  </div>
+                  <strong className="micro-pass-price">{mp.priceXof.toLocaleString('fr-FR')} FCFA</strong>
+                </div>
+                <ul className="plan-feats compact-feats">
+                  {mp.perks.map(pk => (
+                    <li key={pk}><Icon n="check" s={15} /><span>{pk}</span></li>
+                  ))}
+                </ul>
+                {isCurrent ? (
+                  <span className="pill-ok">Pass actuellement actif</span>
+                ) : billingSimulation ? (
+                  <button type="button" className="btn p" disabled={busy} onClick={() => activateFreeSimulation(mp.id)}>
+                    Activer {mp.name} gratuitement
+                  </button>
+                ) : (
+                  <button type="button" className="btn p" disabled={busy} onClick={() => openCheckoutModal(mp.id)}>
+                    Prendre le {mp.name} · {mp.priceXof} FCFA
+                  </button>
+                )}
+              </article>
+            )
+          })}
+        </div>
+      </section>
+
       <div className="plans">
         {PLANS.map(plan => {
           const isCurrent = st.plan === plan.id
@@ -2107,13 +2232,16 @@ export function Subscription() {
         <section className="panel">
           <h2>Statut de votre abonnement</h2>
           <p>
-            Formule actuelle : <strong>Kora {currentPlan.name}</strong> ({st.billing === 'year' ? 'facturation annuelle' : 'facturation mensuelle'}).
+            Formule actuelle : <strong>Kora {currentPlan.name}</strong>
+            {currentMicro ? ` (accès temporaire)` : ` (${st.billing === 'year' ? 'facturation annuelle' : 'facturation mensuelle'})`}.
             {st.cancelAtPeriodEnd
-              ? ` Résiliation programmée le ${fmtDate(st.periodEnd)}.`
+              ? ` Fin d’accès le ${fmtDate(st.periodEnd)}.`
               : ` Prochain renouvellement le ${fmtDate(st.periodEnd)}.`}
           </p>
         </section>
       )}
+
+      <GiftAndReferralSection />
 
       {st.invoices.length > 0 && (
         <section className="panel">
@@ -2177,10 +2305,16 @@ export function Subscription() {
               <div className="checkout-summary">
                 <div>
                   <strong>Kora {selected.name}</strong>
-                  <small className="mu">{billing === 'year' ? 'Facturation annuelle (2 mois offerts)' : 'Facturation mensuelle · sans engagement'}</small>
+                  <small className="mu">
+                    {selectedMicro
+                      ? `${selectedMicro.durationLabel} · fin automatique sans prélèvement`
+                      : billing === 'year'
+                        ? 'Facturation annuelle (2 mois offerts)'
+                        : 'Facturation mensuelle · sans engagement'}
+                  </small>
                 </div>
                 <strong className="checkout-price">
-                  {(billing === 'year' ? selected.priceYear : selected.priceMonth).toLocaleString('fr-FR')} FCFA
+                  {(selected.effectiveBilling === 'year' ? selected.priceYear : selected.priceMonth).toLocaleString('fr-FR')} FCFA
                 </strong>
               </div>
 
@@ -2293,7 +2427,7 @@ export function Subscription() {
                   <Icon n="card" s={18} />
                   {busy
                     ? 'Préparation du paiement…'
-                    : `Payer ${(billing === 'year' ? selected.priceYear : selected.priceMonth).toLocaleString('fr-FR')} FCFA`}
+                    : `Payer ${(selected.effectiveBilling === 'year' ? selected.priceYear : selected.priceMonth).toLocaleString('fr-FR')} FCFA`}
                 </button>
               </div>
             </form>

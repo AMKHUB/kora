@@ -71,6 +71,10 @@ app.use(express.json({
 
 // Toutes les clés API et accès base de données restent exclusivement côté serveur.
 app.get('/api/catalog', (req, res) => catalogHandler(req, res))
+app.get('/s/:id', (req, res) => {
+  req.url = `/api/catalog?action=share&id=${encodeURIComponent(req.params.id)}`
+  return catalogHandler(req, res)
+})
 app.get('/api/health', (_req, res) => {
   res.set('Cache-Control', 'no-store')
   res.json({ status: 'ok', service: 'kora', timestamp: new Date().toISOString() })

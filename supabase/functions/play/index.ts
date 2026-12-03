@@ -146,24 +146,40 @@ Deno.serve(async (req) => {
     if (!epCheck) return json({ error: 'Épisode introuvable pour ce titre' }, 404)
   }
 
-  const { data: t } = await db.from('titles').select('id,status,creator_id,available_from,available_until').eq('id', titleId).maybeSingle()
+  const { data: t } = await db.from('titles').select('id,status,creator_id,available_from,available_until,rental_price_xof,premiere_at').eq('id', titleId).maybeSingle()
   const isPrivileged = acc?.role === 'admin' || (t?.creator_id && t.creator_id === user.id)
   const today = new Date().toISOString().slice(0, 10)
   if (!t || (!isPrivileged && (t.status !== 'published' || (t.available_from && t.available_from > today) || (t.available_until && t.available_until < today))))
     return json({ error: 'Contenu indisponible' }, 404)
 
-  const { data: sub } = await db
-    .from('subscriptions')
-    .select('plan_id,current_period_end')
-    .eq('account_id', user.id)
-    .eq('status', 'active')
-    .order('id', { ascending: false })
-    .limit(1)
-    .maybeSingle()
+  if (!isPrivileged && t.premiere_at && new Date(t.premiere_at).getTime() > Date.now()) {
+    return json({ error: 'Cette avant-première n’a pas encore commencé.' }, 403)
+  }
+
+  const [{ data: sub }, { data: rental }] = await Promise.all([
+    db
+      .from('subscriptions')
+      .select('plan_id,current_period_end')
+      .eq('account_id', user.id)
+      .eq('status', 'active')
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle(),
+    db
+      .from('title_rentals')
+      .select('id,expires_at')
+      .eq('account_id', user.id)
+      .eq('title_id', titleId)
+      .gt('expires_at', new Date().toISOString())
+      .order('expires_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+  ])
 
   const subValid = !!sub && (!sub.current_period_end || new Date(sub.current_period_end).getTime() > Date.now())
   const plan = subValid ? (sub.plan_id ?? 'free') : 'free'
-  const isPaid = plan === 'premium' || plan === 'family'
+  const isPaid = plan === 'premium' || plan === 'family' || plan === 'pass_24h' || plan === 'pass_weekend'
+  const hasActiveRental = Boolean(rental?.id)
 
   const geoCode = (req.headers.get('x-kora-geo-country') || '').trim().toUpperCase()
   const effectiveCountry = ISO_TO_COUNTRY[geoCode] || acc?.country || 'Mali'
@@ -179,8 +195,14 @@ Deno.serve(async (req) => {
     if ((r.available_from && r.available_from > today) || (r.available_until && r.available_until < today)) {
       return json({ error: 'Contenu indisponible sur cette période' }, 403)
     }
-    if (r.access === 'premium' && !isPaid) return json({ error: 'Réservé aux abonnés Premium ou Famille' }, 402)
-    if (r.access === 'rent' || r.access === 'buy') return json({ error: 'Location ou achat requis pour ce titre' }, 402)
+    if (r.access === 'premium' && !isPaid && !hasActiveRental) {
+      return json({ error: 'Réservé aux abonnés Kora, Pass actif ou location 48h' }, 402)
+    }
+    if ((r.access === 'rent' || r.access === 'buy') && !hasActiveRental) {
+      return json({ error: 'Location Avant-première (48h) requise pour ce titre' }, 402)
+    }
+  } else if (!isPrivileged && t.rental_price_xof && t.rental_price_xof > 0 && !isPaid && !hasActiveRental) {
+    return json({ error: 'Location 48h ou Pass Kora requis pour regarder cette œuvre' }, 402)
   }
 
   const q = db.from('video_assets').select('storage_path,hls_url,mime').eq('status', 'ready')
@@ -211,7 +233,7 @@ Deno.serve(async (req) => {
     r2Path: r2Path || null,
     mime: asset?.mime || null,
     plan,
-    ads: !isPaid && !isPrivileged,
+    ads: !isPaid && !hasActiveRental && !isPrivileged,
     subtitles: subtitles || []
   })
 })

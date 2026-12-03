@@ -1,0 +1,848 @@
+import { useEffect, useRef, useState } from 'react'
+import { apiGet, apiPost } from './api'
+import {
+  checkPaymentStatus,
+  LIGDICASH_COUNTRIES,
+  processPaymentCheckout,
+  requestLigdicashWalletOtp,
+  verifyPaymentTransaction
+} from './billing'
+import { Item, useApp } from './store'
+import { Icon, Modal, Poster, Select } from './ui'
+
+export function buildShareLink(itemId: number): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://kora-five-xi.vercel.app'
+  return `${origin}/s/${itemId}`
+}
+
+export function openWhatsAppShare(text: string): void {
+  const url = `https://wa.me/?text=${encodeURIComponent(text)}`
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+export function shareTitleOnWhatsApp(item: Item): void {
+  const link = buildShareLink(item.id)
+  const msg = `🎬 Regarde « ${item.title} » (${item.country}, ${item.year}) sur Kora :\n${link}`
+  openWhatsAppShare(msg)
+}
+
+/* ============================================================================
+   FEATURE 1 : LOCATION À LA SÉANCE (48 HEURES — TVOD & AVANT-PREMIÈRE)
+   ============================================================================ */
+export function RentalCheckoutModal({
+  item,
+  open,
+  onClose
+}: {
+  item: Item
+  open: boolean
+  onClose: () => void
+}) {
+  const { billingSimulation, addRentalLocal, toast, requireAuth } = useApp()
+  const price = item.rentalPriceXof && item.rentalPriceXof > 0 ? item.rentalPriceXof : 500
+  const [flowMode, setFlowMode] = useState<'redirect' | 'direct'>('redirect')
+  const [countryIso, setCountryIso] = useState('ML')
+  const [networkCode, setNetworkCode] = useState('orange_ml')
+  const [payInput, setPayInput] = useState('')
+  const [otpCode, setOtpCode] = useState('')
+  const [walletOtpSent, setWalletOtpSent] = useState(false)
+  const [pendingTxId, setPendingTxId] = useState('')
+  const [paymentUrl, setPaymentUrl] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  const [info, setInfo] = useState('')
+
+  const activeCountry = LIGDICASH_COUNTRIES.find(c => c.iso === countryIso) || LIGDICASH_COUNTRIES[0]
+  const activeNet = activeCountry.networks.find(n => n.code === networkCode) || activeCountry.networks[0]
+  const isWalletNet = flowMode === 'direct' && Boolean(activeNet?.isWallet)
+  const needsPreOtp = flowMode === 'direct' && Boolean(activeNet?.otpPreRequired)
+
+  useEffect(() => {
+    const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : ''
+    const params = new URLSearchParams(hashQuery)
+    const txId = params.get('txId') || ''
+    if (!txId || !txId.startsWith('KORARENT')) return
+    ;(async () => {
+      const ver = await checkPaymentStatus(txId)
+      if (ver.ok && ver.status === 'SUCCESS' && ver.delivered) {
+        addRentalLocal(item.id)
+        toast(`« ${item.title} » est débloqué pendant 48 heures !`, 'ok')
+      }
+    })()
+  }, [item.id])
+
+  const submitRental = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!requireAuth('louer ce titre')) return
+    setBusy(true); setErr(''); setInfo('')
+    const flow = flowMode === 'redirect' ? 'redirect' : isWalletNet ? 'wallet' : 'straight'
+    const res = await processPaymentCheckout({
+      purchaseKind: 'rental',
+      targetTitleId: item.id,
+      provider: activeNet?.provider || 'Mobile Money',
+      customerRef: flow === 'redirect' ? '' : payInput.trim(),
+      countryIso,
+      networkCode: flow === 'redirect' ? 'redirect' : networkCode,
+      otp: (needsPreOtp || isWalletNet) ? otpCode.trim() : '',
+      flow
+    }, billingSimulation)
+    setBusy(false)
+
+    if (!res.ok) {
+      setErr(res.error)
+      return
+    }
+
+    if (res.simulated || res.status === 'SUCCESS') {
+      addRentalLocal(item.id, res.expiresAt)
+      toast(`Location 48h activée pour « ${item.title} » !`, 'ok')
+      onClose()
+      return
+    }
+
+    setPendingTxId(res.txId)
+    setPaymentUrl(res.paymentUrl || '')
+    if (res.paymentUrl) {
+      window.location.assign(res.paymentUrl)
+      return
+    }
+    setInfo('Confirmez sur votre téléphone puis cliquez sur « Vérifier ma location ».')
+  }
+
+  const verifyRentalNow = async () => {
+    if (!pendingTxId) return
+    setBusy(true); setErr(''); setInfo('Vérification en cours…')
+    const ver = await verifyPaymentTransaction(pendingTxId)
+    setBusy(false)
+    if (ver.ok && ver.status === 'SUCCESS' && ver.delivered) {
+      addRentalLocal(item.id)
+      toast(`« ${item.title} » est débloqué pendant 48 heures !`, 'ok')
+      setPendingTxId('')
+      onClose()
+      return
+    }
+    if (ver.status === 'FAILED') {
+      setInfo('')
+      setErr('Le paiement n’a pas abouti. Vous pouvez réessayer.')
+      return
+    }
+    setInfo('Toujours en attente de validation sur votre téléphone.')
+  }
+
+  const sendOtp = async () => {
+    if (!payInput.trim()) { setErr('Saisissez votre numéro Mobile Money.'); return }
+    setBusy(true); setErr('')
+    const r = await requestLigdicashWalletOtp({
+      purchaseKind: 'rental',
+      targetTitleId: item.id,
+      customerRef: payInput.trim(),
+      countryIso
+    })
+    setBusy(false)
+    if (!r.ok) { setErr(r.error || 'Envoi impossible.'); return }
+    setWalletOtpSent(true)
+    setInfo(r.message || 'Code envoyé.')
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} title={`Louer « ${item.title} » (48 h)`} maxWidth={520}>
+      {pendingTxId ? (
+        <div className="form">
+          <p className="mu">Référence : <strong>{pendingTxId}</strong></p>
+          {info && <p className="status-box">{info}</p>}
+          {err && <p className="err-msg">{err}</p>}
+          <div className="btns">
+            <button type="button" className="btn p" disabled={busy} onClick={verifyRentalNow}>
+              <Icon n="check" s={18} />
+              {busy ? 'Vérification…' : 'Vérifier ma location'}
+            </button>
+            {paymentUrl && <a className="btn" href={paymentUrl}>Page de paiement</a>}
+            <button type="button" className="btn" onClick={() => setPendingTxId('')}>Autre moyen</button>
+          </div>
+        </div>
+      ) : (
+        <form className="form" onSubmit={submitRental}>
+          <div className="checkout-summary">
+            <div>
+              <strong>Accès illimité pendant 48 heures</strong>
+              <small className="mu">Sans publicité · Full HD · Aucun abonnement requis</small>
+            </div>
+            <strong className="checkout-price">{price.toLocaleString('fr-FR')} FCFA</strong>
+          </div>
+
+          {!billingSimulation && (
+            <>
+              <div className="chips" role="radiogroup">
+                <button type="button" className={'chip' + (flowMode === 'redirect' ? ' on' : '')} onClick={() => setFlowMode('redirect')}>
+                  Page de paiement sécurisée
+                </button>
+                <button type="button" className={'chip' + (flowMode === 'direct' ? ' on' : '')} onClick={() => setFlowMode('direct')}>
+                  Mobile Money direct
+                </button>
+              </div>
+
+              {flowMode === 'direct' && (
+                <>
+                  <div className="inline">
+                    <label>Pays
+                      <Select value={countryIso} onChange={e => {
+                        const iso = e.target.value
+                        setCountryIso(iso)
+                        const c = LIGDICASH_COUNTRIES.find(x => x.iso === iso)
+                        if (c?.networks[0]) setNetworkCode(c.networks[0].code)
+                      }}>
+                        {LIGDICASH_COUNTRIES.map(c => <option key={c.iso} value={c.iso}>{c.name} ({c.dialCode})</option>)}
+                      </Select>
+                    </label>
+                    <label>Opérateur
+                      <Select value={networkCode} onChange={e => setNetworkCode(e.target.value)}>
+                        {activeCountry.networks.map(n => <option key={n.code} value={n.code}>{n.label}</option>)}
+                      </Select>
+                    </label>
+                  </div>
+                  <label>Numéro Mobile Money
+                    <input className="field" required inputMode="tel" placeholder={`${activeCountry.dialCode} 76 00 00 00`} value={payInput} onChange={e => setPayInput(e.target.value)} />
+                  </label>
+                  {isWalletNet && (
+                    <button type="button" className="btn" disabled={busy || !payInput.trim()} onClick={sendOtp}>
+                      {walletOtpSent ? 'Renvoyer le code OTP' : 'Recevoir mon code OTP'}
+                    </button>
+                  )}
+                  {(needsPreOtp || isWalletNet) && (
+                    <label>Code OTP
+                      <input className="field" required inputMode="numeric" value={otpCode} onChange={e => setOtpCode(e.target.value)} placeholder="123456" />
+                    </label>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {info && <p className="status-box">{info}</p>}
+          {err && <p className="err-msg">{err}</p>}
+
+          <div className="btns">
+            <button type="button" className="btn" onClick={onClose}>Annuler</button>
+            <button type="submit" className="btn p" disabled={busy}>
+              <Icon n="play" s={18} />
+              {busy
+                ? 'Activation…'
+                : billingSimulation
+                  ? 'Débloquer gratuitement (découverte)'
+                  : `Payer ${price.toLocaleString('fr-FR')} FCFA`}
+            </button>
+          </div>
+        </form>
+      )}
+    </Modal>
+  )
+}
+
+/* ============================================================================
+   FEATURE 3 : CARTES CADEAUX DIASPORA & PARRAINAGE WHATSAPP
+   ============================================================================ */
+const GIFT_OFFERS = [
+  { id: 'pass_weekend', billing: 'weekend' as const, label: 'Pass Week-end (72h)', days: 3, priceXof: 500 },
+  { id: 'premium', billing: 'month' as const, label: '1 mois Kora Premium', days: 30, priceXof: 2500 },
+  { id: 'family', billing: 'month' as const, label: '1 mois Famille & Cinéma (4 écrans)', days: 30, priceXof: 4500 }
+]
+
+export function GiftAndReferralSection() {
+  const {
+    st,
+    session,
+    billingSimulation,
+    redeemGiftCode,
+    applyReferralCode,
+    addGiftCodeLocal,
+    toast,
+    requireAuth
+  } = useApp()
+
+  const [codeInput, setCodeInput] = useState('')
+  const [redeemBusy, setRedeemBusy] = useState(false)
+  const [redeemErr, setRedeemErr] = useState('')
+
+  const [giftOfferIdx, setGiftOfferIdx] = useState(1)
+  const [recipientNote, setRecipientNote] = useState('')
+  const [giftBusy, setGiftBusy] = useState(false)
+  const [createdCode, setCreatedCode] = useState('')
+
+  const [friendCode, setFriendCode] = useState('')
+  const [refBusy, setRefBusy] = useState(false)
+  const [refMsg, setRefMsg] = useState('')
+  const [refErr, setRefErr] = useState('')
+
+  const selectedGift = GIFT_OFFERS[giftOfferIdx] || GIFT_OFFERS[1]
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://kora-five-xi.vercel.app'
+
+  const onRedeem = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!codeInput.trim()) return
+    setRedeemBusy(true); setRedeemErr('')
+    const r = await redeemGiftCode(codeInput.trim())
+    setRedeemBusy(false)
+    if (!r.ok) setRedeemErr(r.error || 'Code invalide.')
+    else setCodeInput('')
+  }
+
+  const buyGift = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!requireAuth('offrir une carte cadeau Kora')) return
+    setGiftBusy(true)
+    const res = await processPaymentCheckout({
+      purchaseKind: 'gift',
+      planId: selectedGift.id as any,
+      billing: selectedGift.billing,
+      recipientNote: recipientNote.trim(),
+      flow: 'redirect'
+    }, billingSimulation)
+    setGiftBusy(false)
+
+    if (!res.ok) {
+      toast(res.error, 'err')
+      return
+    }
+    if (res.paymentUrl && !res.simulated) {
+      window.location.assign(res.paymentUrl)
+      return
+    }
+    if (res.giftCode) {
+      setCreatedCode(res.giftCode)
+      addGiftCodeLocal({
+        code: res.giftCode,
+        planId: selectedGift.id,
+        durationDays: selectedGift.days,
+        amountXof: billingSimulation ? 0 : selectedGift.priceXof,
+        recipientNote: recipientNote.trim() || undefined,
+        status: 'active',
+        createdAt: new Date().toISOString()
+      })
+      toast(`Code cadeau ${res.giftCode} généré !`, 'ok')
+    }
+  }
+
+  const sendGiftWhatsApp = (code: string, note?: string) => {
+    const header = note ? `🎁 ${note}\n\n` : '🎁 Je t’offre un accès cinéma sur Kora !\n\n'
+    const text = `${header}Active ton code cadeau *${code}* sur ${origin}/#/abonnement pour regarder films et séries africains sans publicité.`
+    openWhatsAppShare(text)
+  }
+
+  const shareReferralWhatsApp = () => {
+    if (!st.referralCode) return
+    const text = `🎬 Rejoins-moi sur Kora (films & séries d’Afrique) ! Entre mon code d’invitation *${st.referralCode}* sur ${origin}/#/abonnement pour recevoir *3 jours Kora Premium offerts* !`
+    openWhatsAppShare(text)
+  }
+
+  const onApplyReferral = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!friendCode.trim()) return
+    setRefBusy(true); setRefErr(''); setRefMsg('')
+    const r = await applyReferralCode(friendCode.trim())
+    setRefBusy(false)
+    if (!r.ok) setRefErr(r.error || 'Code invalide.')
+    else {
+      setRefMsg(r.message || 'Bonus activé !')
+      setFriendCode('')
+    }
+  }
+
+  return (
+    <div className="gift-ref-grid">
+      {/* 1. Utiliser ou Offrir une Carte Cadeau (Diaspora & Kiosques) */}
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h2><Icon n="gift" s={20} /> Cartes prépayées & Cadeaux Diaspora</h2>
+            <p className="mu">Activez un code reçu sur WhatsApp ou offrez Kora à votre famille au pays.</p>
+          </div>
+        </div>
+
+        <form className="gift-redeem-row" onSubmit={onRedeem}>
+          <input
+            className="field"
+            placeholder="Code reçu (ex. KORA-ABCD-2345)"
+            value={codeInput}
+            onChange={e => setCodeInput(e.target.value.toUpperCase())}
+            aria-label="Saisir un code cadeau Kora"
+          />
+          <button type="submit" className="btn p" disabled={redeemBusy || !codeInput.trim()}>
+            {redeemBusy ? 'Activation…' : 'Activer le code'}
+          </button>
+        </form>
+        {redeemErr && <p className="err-msg">{redeemErr}</p>}
+
+        <hr className="soft-sep" />
+
+        <form className="form" onSubmit={buyGift}>
+          <strong>Offrir un code Kora sur WhatsApp</strong>
+          <div className="chips">
+            {GIFT_OFFERS.map((g, idx) => (
+              <button
+                key={g.id}
+                type="button"
+                className={'chip' + (giftOfferIdx === idx ? ' on' : '')}
+                onClick={() => setGiftOfferIdx(idx)}
+              >
+                {g.label} · {g.priceXof.toLocaleString('fr-FR')} FCFA
+              </button>
+            ))}
+          </div>
+          <input
+            className="field"
+            placeholder="Petit mot pour le bénéficiaire (ex. Bon film la famille !)"
+            value={recipientNote}
+            onChange={e => setRecipientNote(e.target.value)}
+            maxLength={120}
+          />
+          <div className="btns flush">
+            <button type="submit" className="btn p" disabled={giftBusy}>
+              <Icon n="gift" s={17} />
+              {giftBusy
+                ? 'Création du code…'
+                : billingSimulation
+                  ? `Générer un code cadeau gratuit (${selectedGift.label})`
+                  : `Acheter et offrir · ${selectedGift.priceXof.toLocaleString('fr-FR')} FCFA`}
+            </button>
+          </div>
+        </form>
+
+        {createdCode && (
+          <div className="gift-ready-box">
+            <div>
+              <small className="mu">Code prêt à envoyer</small>
+              <strong className="gift-code-pill">{createdCode}</strong>
+            </div>
+            <button type="button" className="btn wa-btn" onClick={() => sendGiftWhatsApp(createdCode, recipientNote)}>
+              <Icon n="whatsapp" s={17} />
+              Envoyer sur WhatsApp
+            </button>
+          </div>
+        )}
+
+        {session && st.giftCodes.length > 0 && (
+          <div className="gift-history">
+            <small className="mu">Vos codes cadeaux créés ({st.giftCodes.length})</small>
+            {st.giftCodes.slice(0, 5).map(g => (
+              <div key={g.code} className="gift-hist-row">
+                <code>{g.code}</code>
+                <span className={g.status === 'redeemed' ? 'pill-spec' : 'pill-ok'}>
+                  {g.status === 'redeemed' ? 'Utilisé' : 'Prêt à offrir'}
+                </span>
+                {g.status === 'active' && (
+                  <button type="button" className="lnk small-lnk" onClick={() => sendGiftWhatsApp(g.code, g.recipientNote)}>
+                    Partager WhatsApp
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* 2. Parrainage WhatsApp */}
+      <section className="panel">
+        <div className="panel-head">
+          <div>
+            <h2><Icon n="whatsapp" s={20} /> Parrainage WhatsApp</h2>
+            <p className="mu">Invitez un proche : il reçoit <strong>3 jours Premium</strong> et vous gagnez <strong>7 jours offerts</strong>.</p>
+          </div>
+        </div>
+
+        {session && st.referralCode ? (
+          <div className="gift-ready-box">
+            <div>
+              <small className="mu">Votre code d’invitation personnel</small>
+              <strong className="gift-code-pill">{st.referralCode}</strong>
+            </div>
+            <div className="btns flush">
+              <button type="button" className="btn wa-btn" onClick={shareReferralWhatsApp}>
+                <Icon n="whatsapp" s={17} />
+                Inviter sur WhatsApp
+              </button>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  navigator.clipboard?.writeText(st.referralCode).then(
+                    () => toast('Code parrain copié !', 'ok'),
+                    () => {}
+                  )
+                }}
+              >
+                Copier
+              </button>
+            </div>
+          </div>
+        ) : (
+          <p className="mu">Connectez-vous pour obtenir votre lien de parrainage personnel.</p>
+        )}
+
+        <hr className="soft-sep" />
+
+        <form className="gift-redeem-row" onSubmit={onApplyReferral}>
+          <input
+            className="field"
+            placeholder="Code reçu d’un ami (ex. AMI-8F2C1A)"
+            value={friendCode}
+            onChange={e => setFriendCode(e.target.value.toUpperCase())}
+            aria-label="Saisir un code parrain"
+          />
+          <button type="submit" className="btn" disabled={refBusy || !friendCode.trim()}>
+            {refBusy ? 'Validation…' : 'Valider l’invitation'}
+          </button>
+        </form>
+        {refMsg && <p className="status-box">{refMsg}</p>}
+        {refErr && <p className="err-msg">{refErr}</p>}
+      </section>
+    </div>
+  )
+}
+
+/* ============================================================================
+   FEATURE 4 : FLUX VERTICAL « EXTRAITS » (FORMAT REELS / TIKTOK)
+   ============================================================================ */
+export function ShortsFeed() {
+  const { items, profile, toggleList, session, toast } = useApp()
+  const feedItems = items.slice(0, 20)
+  const [activeIdx, setActiveIdx] = useState(0)
+  const [muted, setMuted] = useState(true)
+  const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    const root = containerRef.current
+    if (!root) return
+    const slides = Array.from(root.querySelectorAll<HTMLElement>('[data-short-idx]'))
+    if (!slides.length) return
+    const obs = new IntersectionObserver(
+      entries => {
+        for (const entry of entries) {
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+            const idx = Number((entry.target as HTMLElement).dataset.shortIdx || 0)
+            setActiveIdx(idx)
+          }
+        }
+      },
+      { root, threshold: [0.65] }
+    )
+    slides.forEach(s => obs.observe(s))
+    return () => obs.disconnect()
+  }, [feedItems.length])
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const root = containerRef.current
+      if (!root) return
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        const next = Math.min(feedItems.length - 1, activeIdx + 1)
+        root.children[next]?.scrollIntoView({ behavior: 'smooth' })
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        const prev = Math.max(0, activeIdx - 1)
+        root.children[prev]?.scrollIntoView({ behavior: 'smooth' })
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [activeIdx, feedItems.length])
+
+  if (!feedItems.length) {
+    return (
+      <div className="page">
+        <h1>Extraits</h1>
+        <p className="mu">Chargement des extraits du catalogue Kora…</p>
+      </div>
+    )
+  }
+
+  return (
+    <div className="shorts-shell" ref={containerRef} aria-label="Flux vertical d’extraits Kora">
+      {feedItems.map((it, idx) => {
+        const isCurrent = idx === activeIdx
+        const inList = Boolean(session && profile.list.includes(it.id))
+        const previewVideo = it.clipUrl || it.trailer || ''
+        return (
+          <section key={it.id} className="short-slide" data-short-idx={idx}>
+            <div className="short-stage">
+              <Poster item={it} />
+              {isCurrent && previewVideo && (
+                <video
+                  className="short-video"
+                  src={previewVideo}
+                  autoPlay
+                  loop
+                  playsInline
+                  muted={muted}
+                />
+              )}
+              <div className="short-gradient" aria-hidden="true" />
+
+              <div className="short-info">
+                <div className="short-badges">
+                  <span className="pill-accent">{it.badge || (it.type === 'serie' ? 'Série' : 'Cinéma')}</span>
+                  <span className="pill-spec">{it.country} · {it.year}</span>
+                </div>
+                <h2>{it.title}</h2>
+                <p className="short-syn">{it.synopsis}</p>
+                <div className="btns flush">
+                  <a className="btn p" href={session ? `#/lire/${it.id}` : `#/titre/${it.id}`}>
+                    <Icon n="play" s={17} />
+                    {it.type === 'serie' ? 'Voir l’épisode 1' : 'Voir le film complet'}
+                  </a>
+                  <a className="btn glass" href={`#/titre/${it.id}`}>
+                    Fiche
+                  </a>
+                </div>
+              </div>
+
+              <aside className="short-rail" aria-label="Actions rapides">
+                <button
+                  type="button"
+                  className="short-rail-btn"
+                  onClick={() => setMuted(m => !m)}
+                  aria-label={muted ? 'Activer le son' : 'Couper le son'}
+                >
+                  <Icon n={muted ? 'mute' : 'volume'} s={20} />
+                  <span>{muted ? 'Son' : 'Actif'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className={'short-rail-btn' + (inList ? ' on' : '')}
+                  onClick={() => toggleList(it.id)}
+                >
+                  <Icon n={inList ? 'check' : 'plus'} s={20} />
+                  <span>{inList ? 'Listé' : 'Ma liste'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="short-rail-btn wa"
+                  onClick={() => shareTitleOnWhatsApp(it)}
+                >
+                  <Icon n="whatsapp" s={20} />
+                  <span>WhatsApp</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="short-rail-btn"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(buildShareLink(it.id)).then(
+                      () => toast('Lien avec aperçu copié !', 'ok'),
+                      () => {}
+                    )
+                  }}
+                >
+                  <Icon n="share" s={20} />
+                  <span>Lien</span>
+                </button>
+              </aside>
+            </div>
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
+/* ============================================================================
+   FEATURE 5 : GUIDE D'INSTALLATION SUR ÉCRAN D'ACCUEIL (IPHONE / ANDROID)
+   ============================================================================ */
+export function InstallGuideModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return (
+    <Modal open={open} onClose={onClose} title="Installer l’application Kora" maxWidth={460}>
+      <div className="form">
+        <p className="mu">
+          Installez Kora sur votre écran d’accueil pour l’ouvrir en plein écran et accéder immédiatement à vos films enregistrés hors connexion :
+        </p>
+        <ol className="install-steps">
+          <li>Appuyez sur le bouton <strong>Partager</strong> en bas de Safari.</li>
+          <li>Faites défiler puis choisissez <strong>« Sur l’écran d’accueil »</strong>.</li>
+          <li>Appuyez sur <strong>Ajouter</strong> en haut à droite.</li>
+        </ol>
+        <div className="btns">
+          <button type="button" className="btn p wide-btn" onClick={onClose}>J’ai compris</button>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
+/* ============================================================================
+   FEATURE 6 : AVANT-PREMIÈRES ÉVÉNEMENTIELLES (COMPTE À REBOURS & SALLE EN DIRECT)
+   ============================================================================ */
+type PremiereReaction = {
+  id: number
+  author_name: string
+  message: string
+  emoji?: string | null
+  created_at: string
+}
+
+const QUICK_EMOJIS = ['🔥', '👏', '❤️', '🎬', '🇲🇱']
+
+export function PremiereEventBox({ item }: { item: Item }) {
+  const { st, profile, session, isOnline, togglePremiereReminder, requireAuth, toast } = useApp()
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [reactions, setReactions] = useState<PremiereReaction[]>([])
+  const [remindersCount, setRemindersCount] = useState(0)
+  const [msg, setMsg] = useState('')
+  const [sending, setSending] = useState(false)
+  const [roomOpen, setRoomOpen] = useState(false)
+
+  const premiereMs = item.premiereAt ? new Date(item.premiereAt).getTime() : 0
+  const hasPremiere = premiereMs > 0
+  const diffMs = Math.max(0, premiereMs - nowMs)
+  const isUpcoming = hasPremiere && diffMs > 0
+  const isLiveWindow = hasPremiere && diffMs === 0 && (nowMs - premiereMs < 6 * 3_600_000)
+  const reminded = st.premiereReminders.includes(item.id)
+
+  useEffect(() => {
+    if (!isUpcoming) return
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => clearInterval(timer)
+  }, [isUpcoming])
+
+  const loadRoom = async () => {
+    if (!isOnline) return
+    const r = await apiGet<{ reactions?: PremiereReaction[]; remindersCount?: number }>(
+      `/api/catalog?action=premiere-room&id=${item.id}`
+    )
+    if (r.ok && r.data) {
+      setReactions(r.data.reactions || [])
+      setRemindersCount(r.data.remindersCount || 0)
+    }
+  }
+
+  useEffect(() => {
+    if (!hasPremiere && !roomOpen) return
+    loadRoom()
+    if (!roomOpen && !isLiveWindow) return
+    const poll = window.setInterval(loadRoom, 8000)
+    return () => clearInterval(poll)
+  }, [item.id, hasPremiere, roomOpen, isLiveWindow, isOnline])
+
+  const sendReaction = async (text: string, emoji?: string) => {
+    if (!requireAuth('participer à la salle virtuelle')) return
+    setSending(true)
+    const r = await apiPost<{ reaction?: PremiereReaction }>('/api/me?action=premiere-react', {
+      titleId: item.id,
+      authorName: profile.name || st.accountName || 'Spectateur',
+      message: text || emoji || '👏',
+      emoji
+    })
+    setSending(false)
+    if (r.ok && r.data?.reaction) {
+      setReactions(prev => [...prev.slice(-34), r.data.reaction!])
+      setMsg('')
+    } else {
+      toast(r.data?.error || 'Envoi impossible.', 'err')
+    }
+  }
+
+  if (!hasPremiere && !roomOpen) {
+    return (
+      <div className="premiere-inline-trigger">
+        <button type="button" className="btn" onClick={() => setRoomOpen(true)}>
+          <Icon n="sparkles" s={17} />
+          Ouvrir la salle virtuelle des spectateurs
+        </button>
+      </div>
+    )
+  }
+
+  const days = Math.floor(diffMs / 86_400_000)
+  const hours = Math.floor((diffMs % 86_400_000) / 3_600_000)
+  const mins = Math.floor((diffMs % 3_600_000) / 60_000)
+  const secs = Math.floor((diffMs % 60_000) / 1000)
+
+  return (
+    <section className="premiere-box">
+      <div className="premiere-head">
+        <div>
+          <span className={isUpcoming ? 'pill-accent' : 'pill-ok'}>
+            {isUpcoming ? 'Avant-première programmée' : isLiveWindow ? 'Séance événementielle EN DIRECT' : 'Salle des spectateurs'}
+          </span>
+          <h2>
+            {isUpcoming
+              ? `Ouverture des portes le ${new Date(premiereMs).toLocaleString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' })}`
+              : `Séance collective · ${item.title}`}
+          </h2>
+          {remindersCount > 0 && (
+            <small className="mu">{remindersCount + (reminded ? 0 : 0)} spectateur{remindersCount > 1 ? 's' : ''} en attente</small>
+          )}
+        </div>
+
+        {isUpcoming && (
+          <div className="countdown-grid" aria-label="Compte à rebours avant la sortie">
+            <div><strong>{String(days).padStart(2, '0')}</strong><small>Jours</small></div>
+            <div><strong>{String(hours).padStart(2, '0')}</strong><small>Heures</small></div>
+            <div><strong>{String(mins).padStart(2, '0')}</strong><small>Min</small></div>
+            <div><strong>{String(secs).padStart(2, '0')}</strong><small>Sec</small></div>
+          </div>
+        )}
+      </div>
+
+      {isUpcoming && (
+        <div className="btns flush">
+          <button
+            type="button"
+            className={'btn ' + (reminded ? 'active-btn' : 'p')}
+            onClick={() => togglePremiereReminder(item.id)}
+          >
+            <Icon n={reminded ? 'check' : 'bell'} s={17} />
+            {reminded ? 'Rappel programmé' : 'Me rappeler la sortie'}
+          </button>
+          <button type="button" className="btn wa-btn" onClick={() => shareTitleOnWhatsApp(item)}>
+            <Icon n="whatsapp" s={17} />
+            Inviter des amis sur WhatsApp
+          </button>
+        </div>
+      )}
+
+      <div className="premiere-chat">
+        <div className="premiere-reactions-list">
+          {!reactions.length ? (
+            <p className="mu">Soyez le premier à laisser un mot ou un applaudissement dans la salle !</p>
+          ) : (
+            reactions.map(rc => (
+              <div key={rc.id} className="premiere-msg">
+                <strong>{rc.author_name}</strong>
+                <span>{rc.emoji && rc.emoji !== rc.message ? `${rc.emoji} ` : ''}{rc.message}</span>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="premiere-quick-emojis">
+          {QUICK_EMOJIS.map(em => (
+            <button key={em} type="button" className="chip" disabled={sending} onClick={() => sendReaction(em, em)}>
+              {em}
+            </button>
+          ))}
+        </div>
+
+        <form
+          className="gift-redeem-row"
+          onSubmit={e => {
+            e.preventDefault()
+            if (msg.trim()) sendReaction(msg.trim())
+          }}
+        >
+          <input
+            className="field"
+            placeholder={session ? 'Réagir en direct avec la salle…' : 'Connectez-vous pour écrire dans la salle'}
+            value={msg}
+            onChange={e => setMsg(e.target.value)}
+            maxLength={200}
+          />
+          <button type="submit" className="btn p" disabled={sending || !msg.trim()}>
+            Envoyer
+          </button>
+        </form>
+      </div>
+    </section>
+  )
+}
