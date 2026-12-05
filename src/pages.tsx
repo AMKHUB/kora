@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AVATARS, BillingCycle, Episode, Item, MICRO_PASSES, PLANS, PlanId, Profile as ProfileType, ThemeMode, useApp } from './store'
 import { BrandLogo, Card, Icon, Meta, Modal, PinModal, Poster, ProfileAvatar, Row, Select } from './ui'
-import { AccountBox, AccountSummary } from './auth'
 import {
   buildShareLink,
   GiftAndReferralSection,
@@ -1090,16 +1089,16 @@ export function Detail({ id }: { id: number }) {
 }
 
 /* ============================================================================
-   PROFIL (ÉPURÉ) — Profil actif, foyer, compte et historique récent
-   Les réglages avancés (thème, lecture, appareils, notifications) sont dans #/parametres
+   PROFIL (REFONTE COMPLÈTE) — Sans bloc "Mon compte", avatars seuls avec nom au survol,
+   et bouton dédié ouvrant la nouvelle page #/historique
    ============================================================================ */
 export function Profile() {
   const {
-    st, profile, items, byId, selectProfile, addProfile, updateProfile, deleteProfile,
-    removeHistory, clearHistory, unreadCount
+    st, profile, byId, selectProfile, addProfile, updateProfile, deleteProfile, unreadCount
   } = useApp()
 
   const [createOpen, setCreateOpen] = useState(false)
+  const [manageMode, setManageMode] = useState(false)
   const [newName, setNewName] = useState('')
   const [newKid, setNewKid] = useState(false)
   const [newAvatar, setNewAvatar] = useState(AVATARS[0].id)
@@ -1112,9 +1111,16 @@ export function Profile() {
   const [editPin, setEditPin] = useState('')
 
   const hist = Object.keys(profile.hist).map(Number).map(byId).filter(Boolean) as Item[]
+  const activeMicro = MICRO_PASSES.find(m => m.id === st.plan)
   const activePlan = PLANS.find(p => p.id === st.plan) || PLANS[0]
+  const planLabel = activeMicro ? activeMicro.name : activePlan.name
+  const maxProfiles = activePlan.profiles
 
-  const switchProfile = (p: ProfileType) => {
+  const onAvatarClick = (p: ProfileType) => {
+    if (manageMode) {
+      openEdit(p)
+      return
+    }
     if (p.id === st.cur) return
     if (p.hasPin) setPinTarget(p)
     else selectProfile(p.id)
@@ -1129,70 +1135,134 @@ export function Profile() {
   }
 
   return (
-    <div className="page profile-page">
-      <div className="page-head">
-        <div className="profile-hero-id">
-          <ProfileAvatar profile={profile} size={58} />
-          <div>
-            <h1>{profile.name}</h1>
-            <p className="mu">Formule <strong>Kora {activePlan.name}</strong> · {items.length} titres accessibles</p>
+    <div className="page profile-redesign">
+      {/* En-tête cinéma centré du profil actif */}
+      <header className="prof-showcase">
+        <button
+          type="button"
+          className="prof-hero-avatar-btn"
+          onClick={() => openEdit(profile)}
+          title={`Modifier le profil ${profile.name}`}
+          aria-label={`Modifier le profil ${profile.name}`}
+        >
+          <ProfileAvatar profile={profile} size={84} />
+          <span className="prof-edit-badge" aria-hidden="true">
+            <Icon n="edit" s={14} />
+          </span>
+        </button>
+
+        <div className="prof-showcase-text">
+          <div className="prof-badges-row">
+            <span className="pill-accent">Kora {planLabel}</span>
+            {profile.kid && <span className="pill-spec">Profil Enfant</span>}
           </div>
+          <h1>{profile.name}</h1>
         </div>
-        <div className="btns flush">
-          <a className="btn" href="#/parametres">
-            <Icon n="gear" s={18} />
-            Paramètres {unreadCount > 0 && <span className="pill-accent">{unreadCount}</span>}
-          </a>
-          <a className="btn p" href="#/abonnement"><Icon n="crown" s={18} />Abonnement</a>
-        </div>
-      </div>
+      </header>
 
-      <AccountSummary />
-
-      {/* Profils du foyer */}
-      <section className="panel">
-        <div className="panel-head">
-          <h2>Profils du foyer ({st.profiles.length}/{activePlan.profiles})</h2>
-          <button type="button" className="btn" onClick={() => setCreateOpen(true)}>
-            <Icon n="plus" s={18} />Nouveau profil
+      {/* Profils du foyer : UNIQUEMENT la photo/avatar, nom affiché au survol */}
+      <section className="prof-foyer-section" aria-label="Profils du foyer">
+        <div className="prof-foyer-head">
+          <h2>Profils du foyer ({st.profiles.length}/{maxProfiles})</h2>
+          <button
+            type="button"
+            className={'chip' + (manageMode ? ' on' : '')}
+            onClick={() => setManageMode(m => !m)}
+          >
+            <Icon n="edit" s={14} />
+            {manageMode ? 'Terminer' : 'Modifier'}
           </button>
         </div>
-        <div className="profile-grid">
-          {st.profiles.map(p => (
-            <div key={p.id} className={'profile-card' + (p.id === st.cur ? ' on' : '')}>
-              <button type="button" className="profile-select" onClick={() => switchProfile(p)}>
-                <ProfileAvatar profile={p} size={48} />
-                <div>
-                  <strong>{p.name}</strong>
-                  <small className="mu">
-                    {p.kid ? 'Enfant (7+ max)' : 'Adulte'}
-                    {p.hasPin ? ' · PIN' : ''}
-                  </small>
-                </div>
+
+        <div className="foyer-avatars-row">
+          {st.profiles.map(p => {
+            const isActive = p.id === st.cur
+            const tooltipLabel = `${p.name}${p.kid ? ' · Enfant' : ''}${p.hasPin ? ' 🔒' : ''}`
+            return (
+              <button
+                key={p.id}
+                type="button"
+                className={'foyer-avatar-item' + (isActive ? ' active' : '') + (manageMode ? ' managing' : '')}
+                onClick={() => onAvatarClick(p)}
+                aria-label={manageMode ? `Modifier ${p.name}` : `Activer le profil ${p.name}`}
+                title={p.name}
+              >
+                <span className="foyer-tooltip" role="tooltip">{tooltipLabel}</span>
+                <span className="foyer-avatar-ring">
+                  <ProfileAvatar profile={p} size={64} />
+                  {manageMode && (
+                    <span className="foyer-manage-overlay" aria-hidden="true">
+                      <Icon n="edit" s={18} />
+                    </span>
+                  )}
+                </span>
+                {isActive && !manageMode && <span className="foyer-active-dot" aria-hidden="true" />}
               </button>
-              <button type="button" className="lnk small-lnk" onClick={() => openEdit(p)}>Modifier</button>
-            </div>
-          ))}
+            )
+          })}
+
+          {st.profiles.length < maxProfiles && (
+            <button
+              type="button"
+              className="foyer-avatar-item add-btn"
+              onClick={() => setCreateOpen(true)}
+              aria-label="Ajouter un profil au foyer"
+              title="Ajouter un profil"
+            >
+              <span className="foyer-tooltip" role="tooltip">Nouveau profil</span>
+              <span className="foyer-add-circle">
+                <Icon n="plus" s={24} />
+              </span>
+            </button>
+          )}
         </div>
       </section>
 
-      {/* Historique de visionnage */}
-      <section className="panel">
-        <div className="panel-head">
-          <h2>Historique de visionnage ({hist.length})</h2>
-          {hist.length > 0 && <button type="button" className="lnk" onClick={clearHistory}>Tout effacer</button>}
-        </div>
-        {!hist.length ? <p className="mu">Aucun visionnage enregistré pour {profile.name}.</p> : (
-          <div className="hist-list">
-            {hist.map(i => (
-              <div key={i.id} className="hist-item">
-                <Card item={i} progressSec={profile.hist[i.id]} />
-                <button type="button" className="lnk small-lnk" onClick={() => removeHistory(i.id)}>Retirer</button>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      {/* Navigation du profil : Historique de visionnage transformé en bouton vers sa propre page */}
+      <nav className="prof-actions-grid" aria-label="Raccourcis de votre espace">
+        <a className="prof-action-btn highlight" href="#/historique">
+          <span className="prof-action-icon"><Icon n="film" s={22} /></span>
+          <span className="prof-action-body">
+            <strong>Historique de visionnage</strong>
+            <small className="mu">
+              {hist.length > 0
+                ? `${hist.length} titre${hist.length > 1 ? 's' : ''} visionné${hist.length > 1 ? 's' : ''} récemment`
+                : 'Aucune lecture enregistrée pour ce profil'}
+            </small>
+          </span>
+          <span className="prof-action-arrow" aria-hidden="true"><Icon n="chevR" s={20} /></span>
+        </a>
+
+        <a className="prof-action-btn" href="#/ma-liste">
+          <span className="prof-action-icon"><Icon n="list" s={22} /></span>
+          <span className="prof-action-body">
+            <strong>Ma liste & Téléchargements</strong>
+            <small className="mu">{profile.list.length} favori{profile.list.length > 1 ? 's' : ''} et vidéos hors ligne</small>
+          </span>
+          <span className="prof-action-arrow" aria-hidden="true"><Icon n="chevR" s={20} /></span>
+        </a>
+
+        <a className="prof-action-btn" href="#/abonnement">
+          <span className="prof-action-icon"><Icon n="crown" s={22} /></span>
+          <span className="prof-action-body">
+            <strong>Abonnement, Pass & Cadeaux</strong>
+            <small className="mu">Offre actuelle : Kora {planLabel}</small>
+          </span>
+          <span className="prof-action-arrow" aria-hidden="true"><Icon n="chevR" s={20} /></span>
+        </a>
+
+        <a className="prof-action-btn" href="#/parametres">
+          <span className="prof-action-icon"><Icon n="gear" s={22} /></span>
+          <span className="prof-action-body">
+            <strong>
+              Paramètres
+              {unreadCount > 0 && <span className="pill-accent" style={{ marginLeft: 8 }}>{unreadCount}</span>}
+            </strong>
+            <small className="mu">Apparence, lecture, appareils, notifications et compte</small>
+          </span>
+          <span className="prof-action-arrow" aria-hidden="true"><Icon n="chevR" s={20} /></span>
+        </a>
+      </nav>
 
       <PinModal
         profile={pinTarget}
@@ -1248,6 +1318,7 @@ export function Profile() {
                 ...(editPin ? { pin: editPin } : {})
               })
               setEditing(null)
+              setManageMode(false)
             }}
           >
             <label>Nom du profil
@@ -1273,7 +1344,7 @@ export function Profile() {
                 </button>
               )}
               {st.profiles.length > 1 && (
-                <button type="button" className="btn danger" onClick={async () => { await deleteProfile(editing.id); setEditing(null) }}>
+                <button type="button" className="btn danger" onClick={async () => { await deleteProfile(editing.id); setEditing(null); setManageMode(false) }}>
                   <Icon n="trash" s={16} />Supprimer
                 </button>
               )}
@@ -1281,6 +1352,58 @@ export function Profile() {
           </form>
         )}
       </Modal>
+
+      <Footer />
+    </div>
+  )
+}
+
+/* ============================================================================
+   PAGE DÉDIÉE : HISTORIQUE DE VISIONNAGE (#/historique)
+   ============================================================================ */
+export function WatchHistory() {
+  const { profile, byId, removeHistory, clearHistory } = useApp()
+  const hist = Object.keys(profile.hist).map(Number).map(byId).filter(Boolean) as Item[]
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <a className="lnk" href="#/profil" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+            <Icon n="back" s={17} />
+            Retour au profil
+          </a>
+          <h1>Historique de visionnage</h1>
+          <p className="mu">
+            Profil actif : <strong>{profile.name}</strong> · {hist.length} titre{hist.length > 1 ? 's' : ''}
+          </p>
+        </div>
+        {hist.length > 0 && (
+          <button type="button" className="btn" onClick={clearHistory}>
+            <Icon n="trash" s={16} />
+            Tout effacer
+          </button>
+        )}
+      </div>
+
+      {!hist.length ? (
+        <div className="empty-box">
+          <p className="mu">Aucun visionnage enregistré pour {profile.name}.</p>
+          <a className="btn p" href="#/">Découvrir le catalogue</a>
+        </div>
+      ) : (
+        <div className="hist-list">
+          {hist.map(i => (
+            <div key={i.id} className="hist-item">
+              <Card item={i} progressSec={profile.hist[i.id]} />
+              <button type="button" className="btn" style={{ width: '100%', minHeight: 34, fontSize: '0.82rem' }} onClick={() => removeHistory(i.id)}>
+                <Icon n="trash" s={14} />
+                Retirer
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
 
       <Footer />
     </div>

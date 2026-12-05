@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { Provider, useApp } from './store'
 import { BrandLogo, Icon, MaintenancePage, ProfileAvatar, ToastHost } from './ui'
-import { Detail, Home, MyList, NotFound, Profile, Search, Settings, Subscription } from './pages'
+import { Detail, Home, MyList, NotFound, Profile, Search, Settings, Subscription, WatchHistory } from './pages'
 import { InstallGuideModal, ShortsFeed } from './extras'
 import { Privacy, Terms } from './legal'
 import { Auth, AuthRequiredGate, EmailConfirmPage, ResetPasswordPage } from './auth'
@@ -190,7 +190,7 @@ function TopNav() {
 
       <nav className="mobile-dock" aria-label="Navigation mobile">
         {mobileNav.map(([k, t, i]) => {
-          const active = k === 'explorer' ? isExploreRoute : cur === k
+          const active = k === 'explorer' ? isExploreRoute : k === 'profil' ? (cur === 'profil' || cur === 'historique') : cur === k
           return (
             <a key={k} href={`#/${k}`} className={active ? 'on' : ''} aria-current={active ? 'page' : undefined}>
               <Icon n={i} s={20} />
@@ -264,7 +264,9 @@ function Routes() {
     case 'ma-liste':
       return protectedRoute('Ma bibliothèque', 'Connectez-vous pour enregistrer des œuvres dans votre liste et retrouver vos téléchargements.', <MyList q={q} />)
     case 'profil':
-      return protectedRoute('Mon profil & foyer', 'Connectez-vous pour accéder à vos profils du foyer et à votre historique.', <Profile />)
+      return protectedRoute('Mon profil & foyer', 'Connectez-vous pour accéder à vos profils du foyer et à votre espace personnel.', <Profile />)
+    case 'historique':
+      return protectedRoute('Historique de visionnage', 'Connectez-vous pour retrouver et gérer les œuvres que vous avez regardées.', <WatchHistory />)
     case 'parametres':
       return protectedRoute('Paramètres du compte', 'Connectez-vous pour personnaliser vos préférences de lecture, appareils et sécurité.', <Settings />)
     case 'abonnement':
