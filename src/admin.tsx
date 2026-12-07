@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { apiGet, apiPost, uploadFileToSignedUrl } from './api'
 import { useApp } from './store'
 import { isVideoFile, matchFilesToEpisodes, probeVideoDurationMin } from './episodeMatcher'
+import { TorrentAndMetadataImporter } from './TorrentImporter'
 import { Icon, Select } from './ui'
 
 const num = (n: unknown) => Number(n || 0).toLocaleString('fr-FR')
@@ -44,7 +45,18 @@ export function Admin({ q }: { q: URLSearchParams }) {
   }
 
   const tabs: [string, string][] = role === 'admin'
-    ? [['stats', 'Pilotage & Métriques'], ['ads', 'Publicités'], ['vouchers', 'Cartes & Codes prépayés'], ['titles', 'Métadonnées catalogue'], ['import', 'Import & Catalogue libre'], ['rights', 'Droits par pays'], ['users', 'Comptes & Rôles'], ['reports', 'Signalements']]
+    ? [
+        ['stats', 'Pilotage & Métriques'],
+        ['finance', 'Finances & Retraits'],
+        ['collections', 'Collections & Festivals'],
+        ['ads', 'Publicités'],
+        ['vouchers', 'Cartes & Codes prépayés'],
+        ['titles', 'Métadonnées catalogue'],
+        ['import', 'Import (.torrent, YouTube, Libre)'],
+        ['rights', 'Droits par pays'],
+        ['users', 'Comptes & Rôles'],
+        ['reports', 'Signalements']
+      ]
     : [['reports', 'Signalements']]
   const defaultTab = role === 'admin' ? 'stats' : 'reports'
   const tab = tabs.some(([k]) => k === q.get('t')) ? (q.get('t') as string) : defaultTab
@@ -71,6 +83,8 @@ export function Admin({ q }: { q: URLSearchParams }) {
       </div>
 
       {tab === 'stats' && <Stats />}
+      {tab === 'finance' && <FinanceDashboard />}
+      {tab === 'collections' && <CollectionsManager />}
       {tab === 'ads' && <AdsManager />}
       {tab === 'vouchers' && <VouchersManager />}
       {tab === 'titles' && (id && id !== 'new' ? <MetadataEditor key={id} id={id} /> : <List />)}
@@ -1340,7 +1354,7 @@ type ImportedPreview = {
 
 function CatalogImporter() {
   const { reloadCatalog, toast } = useApp()
-  const [subTab, setSubTab] = useState<'youtube' | 'cc'>('youtube')
+  const [subTab, setSubTab] = useState<'torrent' | 'youtube' | 'cc'>('torrent')
 
   // État Import Express YouTube
   const [ytUrl, setYtUrl] = useState('')
@@ -1614,6 +1628,9 @@ function CatalogImporter() {
   return (
     <div className="admin-dash">
       <div className="chips" role="tablist" aria-label="Outils d’import catalogue">
+        <button type="button" role="tab" aria-selected={subTab === 'torrent'} className={'chip' + (subTab === 'torrent' ? ' on' : '')} onClick={() => setSubTab('torrent')}>
+          Fichier .torrent & Recherche auto (Couverture + Synopsis)
+        </button>
         <button type="button" role="tab" aria-selected={subTab === 'youtube'} className={'chip' + (subTab === 'youtube' ? ' on' : '')} onClick={() => setSubTab('youtube')}>
           Import Express (Lien YouTube)
         </button>
@@ -1621,6 +1638,25 @@ function CatalogImporter() {
           Catalogue Libre (CC-BY & Domaine public)
         </button>
       </div>
+
+      {subTab === 'torrent' && (
+        <section className="panel form" style={{ maxWidth: 'none' }}>
+          <div>
+            <h2>Ajouter un film ou une série depuis un fichier .torrent</h2>
+            <p className="mu">
+              Chargez un fichier <code>.torrent</code> : Kora extrait le titre et les épisodes, recherche automatiquement la page de couverture haute résolution, le synopsis et les métadonnées en ligne, puis téléverse vos fichiers vidéo sur la plateforme.
+            </p>
+          </div>
+          <TorrentAndMetadataImporter
+            mode="admin"
+            availableGenres={genres}
+            onAdminImported={msg => {
+              toast(msg, 'ok')
+              reloadCatalog()
+            }}
+          />
+        </section>
+      )}
 
       {subTab === 'youtube' && (
         <section className="panel form" style={{ maxWidth: 'none' }}>
@@ -1980,6 +2016,307 @@ function CatalogImporter() {
           )}
         </section>
       )}
+    </div>
+  )
+}
+
+/* ============================================================================
+   AXE 6 : TABLEAU DE BORD FINANCIER UNIFIÉ & SUIVI DES RETRAITS CRÉATEURS
+   ============================================================================ */
+function FinanceDashboard() {
+  const { toast } = useApp()
+  const [fin, setFin] = useState<any>(null)
+  const [loading, setLoading] = useState(true)
+  const [verifyingTx, setVerifyingTx] = useState('')
+
+  const loadFinance = async () => {
+    setLoading(true)
+    const r = await apiGet<{ finance?: any; error?: string }>('/api/admin?action=finance')
+    setLoading(false)
+    if (!r.ok) {
+      toast(r.data?.error || 'Impossible de charger les données financières.', 'err')
+      return
+    }
+    setFin(r.data.finance || {})
+  }
+
+  useEffect(() => { loadFinance() }, [])
+
+  const verifyPayout = async (txId: string) => {
+    if (!txId) return
+    setVerifyingTx(txId)
+    const r = await apiGet<{ status?: string; error?: string }>(`/api/checkout?action=payout-verify&txId=${encodeURIComponent(txId)}`)
+    setVerifyingTx('')
+    if (!r.ok) {
+      toast(r.data?.error || 'Vérification indisponible pour ce virement.', 'err')
+      return
+    }
+    toast(`Statut du virement ${txId} : ${r.data?.status || 'Vérifié'}`, 'ok')
+    loadFinance()
+  }
+
+  if (loading) return <p className="mu">Chargement du bilan financier consolidé…</p>
+  if (!fin) return <p className="mu">Aucune donnée financière disponible.</p>
+
+  const kindLabel = (k: string) =>
+    k === 'pass' ? 'Micro-Pass (24h/WE)' : k === 'rental' ? 'Location 48h' : k === 'gift' ? 'Carte cadeau' : 'Abonnement'
+
+  const kpis: [string, string][] = [
+    ['Recettes totales encaissées', `${num(fin.total_revenue_xof)} FCFA`],
+    ['Solde net plateforme', `${num(fin.net_platform_xof)} FCFA`],
+    [`Abonnements (${num(fin.active_subscriptions)} actifs)`, `${num(fin.subscription_revenue_xof)} FCFA`],
+    [`Micro-Pass (${num(fin.active_passes)} actifs)`, `${num(fin.pass_revenue_xof)} FCFA`],
+    [`Locations 48h (${num(fin.active_rentals)} en cours)`, `${num(fin.rental_revenue_xof)} FCFA`],
+    [`Cartes prépayées (${num(fin.gifts_redeemed)}/${num(Number(fin.gifts_active || 0) + Number(fin.gifts_redeemed || 0))})`, `${num(fin.gift_revenue_xof)} FCFA`],
+    ['Reversements créateurs payés', `${num(fin.payout_completed_xof)} FCFA`],
+    ['Retraits créateurs en attente', `${num(fin.payout_pending_xof)} FCFA`]
+  ]
+
+  const recentPayments: any[] = Array.isArray(fin.recent_payments) ? fin.recent_payments : []
+  const recentPayouts: any[] = Array.isArray(fin.recent_payouts) ? fin.recent_payouts : []
+
+  return (
+    <div className="admin-dash">
+      <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+        <div>
+          <h2>Bilan financier consolidé (FCFA)</h2>
+          <p className="mu">Suivi unifié des abonnements, Pass 24h/Week-end, locations à la séance, cartes cadeaux et virements créateurs.</p>
+        </div>
+        <button type="button" className="btn" onClick={loadFinance}>Actualiser</button>
+      </div>
+
+      <dl className="stats">
+        {kpis.map(([label, val]) => (
+          <div key={label}><dt>{label}</dt><dd>{val}</dd></div>
+        ))}
+      </dl>
+
+      <section className="panel">
+        <h2>Virements & Retraits Créateurs Mobile Money ({recentPayouts.length})</h2>
+        <Table
+          head={['Créateur / Chaîne', 'Montant', 'Destinataire', 'Opérateur', 'Statut', 'Date', 'Action']}
+          empty="Aucune demande de retrait créateur enregistrée pour le moment."
+          rows={recentPayouts.map(w => [
+            <strong key={`c-${w.id}`}>{w.creator_name || 'Créateur'}</strong>,
+            `${num(w.amount)} ${w.currency || 'FCFA'}`,
+            `${w.recipient_phone || '—'} (${w.country || 'ML'})`,
+            w.operator_name || w.payout_mode || 'Mobile Money',
+            <span
+              key={`st-${w.id}`}
+              className={String(w.status).toLowerCase() === 'completed' ? 'pill-ok' : 'pill-spec'}
+            >
+              {String(w.status).toLowerCase() === 'completed' ? 'Versé' : String(w.status).toLowerCase() === 'failed' ? 'Échec' : 'En cours'}
+            </span>,
+            w.created_at ? new Date(w.created_at).toLocaleDateString('fr-FR') : '—',
+            w.tx_id && String(w.status).toLowerCase() === 'pending' ? (
+              <button
+                key={`v-${w.id}`}
+                type="button"
+                className="btn"
+                disabled={verifyingTx === w.tx_id}
+                onClick={() => verifyPayout(w.tx_id)}
+              >
+                {verifyingTx === w.tx_id ? 'Vérif…' : 'Vérifier'}
+              </button>
+            ) : '—'
+          ])}
+        />
+      </section>
+
+      <section className="panel">
+        <h2>Journal des derniers encaissements ({recentPayments.length})</h2>
+        <Table
+          head={['Client', 'Type d’achat', 'Formule', 'Montant', 'Opérateur', 'Statut', 'Date']}
+          empty="Aucun paiement enregistré pour le moment."
+          rows={recentPayments.map(p => [
+            p.account_name || 'Spectateur',
+            kindLabel(p.purchase_kind),
+            p.plan_id || '—',
+            `${num(p.amount_xof)} FCFA`,
+            p.operator_name || p.provider || 'Mobile Money',
+            <span key={`ps-${p.id}`} className={p.status === 'paid' ? 'pill-ok' : 'pill-spec'}>
+              {p.status === 'paid' ? 'Payé' : p.status}
+            </span>,
+            p.created_at ? new Date(p.created_at).toLocaleDateString('fr-FR') : '—'
+          ])}
+        />
+      </section>
+    </div>
+  )
+}
+
+/* ============================================================================
+   AXE 5 : GESTIONNAIRE DE COLLECTIONS ÉDITORIALES & FESTIVALS (ACCUEIL)
+   ============================================================================ */
+function CollectionsManager() {
+  const { reloadCatalog, toast } = useApp()
+  const [collections, setCollections] = useState<any[]>([])
+  const [allTitles, setAllTitles] = useState<any[]>([])
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+
+  const [editId, setEditId] = useState<number | null>(null)
+  const [colTitle, setColTitle] = useState('')
+  const [colBadge, setColBadge] = useState('Sélection FESPACO')
+  const [colSubtitle, setColSubtitle] = useState('')
+  const [colPos, setColPos] = useState(0)
+  const [colActive, setColActive] = useState(true)
+  const [selectedTitleIds, setSelectedTitleIds] = useState<number[]>([])
+
+  const load = async () => {
+    setLoading(true)
+    const r = await apiGet<{ collections?: any[]; titles?: any[] }>('/api/admin?action=collections')
+    setLoading(false)
+    if (r.ok) {
+      setCollections(r.data.collections || [])
+      setAllTitles((r.data.titles || []).filter((t: any) => t.status === 'published'))
+    }
+  }
+
+  useEffect(() => { load() }, [])
+
+  const resetForm = () => {
+    setEditId(null)
+    setColTitle('')
+    setColBadge('Sélection FESPACO')
+    setColSubtitle('')
+    setColPos(0)
+    setColActive(true)
+    setSelectedTitleIds([])
+  }
+
+  const startEdit = (c: any) => {
+    setEditId(c.id)
+    setColTitle(c.title || '')
+    setColBadge(c.badge || 'Sélection Kora')
+    setColSubtitle(c.subtitle || '')
+    setColPos(Number(c.position) || 0)
+    setColActive(c.active !== false)
+    setSelectedTitleIds(Array.isArray(c.title_ids) ? c.title_ids.map(Number) : [])
+  }
+
+  const save = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!colTitle.trim()) return
+    setSaving(true)
+    const r = await apiPost('/api/admin?action=save-collection', {
+      id: editId,
+      title: colTitle.trim(),
+      badge: colBadge.trim() || 'Sélection Kora',
+      subtitle: colSubtitle.trim(),
+      position: colPos,
+      active: colActive,
+      title_ids: selectedTitleIds
+    })
+    setSaving(false)
+    if (!r.ok) {
+      toast(r.data?.error || 'Impossible d’enregistrer la collection.', 'err')
+      return
+    }
+    toast(editId ? 'Collection mise à jour sur l’accueil !' : 'Nouvelle collection publiée sur l’accueil !', 'ok')
+    resetForm()
+    load()
+    reloadCatalog()
+  }
+
+  const remove = async (id: number) => {
+    const r = await apiPost('/api/admin?action=delete-collection', { id })
+    if (r.ok) {
+      toast('Collection supprimée.', 'info')
+      load()
+      reloadCatalog()
+    }
+  }
+
+  const togglePickTitle = (tid: number) => {
+    setSelectedTitleIds(prev => prev.includes(tid) ? prev.filter(x => x !== tid) : [...prev, tid])
+  }
+
+  if (loading) return <p className="mu">Chargement des collections éditoriales…</p>
+
+  return (
+    <div className="admin-dash">
+      <section className="panel form" style={{ maxWidth: 'none' }}>
+        <div className="panel-head">
+          <div>
+            <h2>{editId ? 'Modifier la collection' : 'Créer une collection éditoriale ou sélection festival'}</h2>
+            <p className="mu">Mettez en avant une thématique sur la page d’accueil (ex. Sélection FESPACO, Nuits de Bamako, Spécial Ramadan, Humour d’Afrique).</p>
+          </div>
+          {editId && <button type="button" className="btn" onClick={resetForm}>Nouvelle collection</button>}
+        </div>
+
+        <form className="form" onSubmit={save}>
+          <div className="inline">
+            <label>Titre de la rangée sur l’accueil
+              <input className="field" required value={colTitle} onChange={e => setColTitle(e.target.value)} placeholder="Ex. Les Pépites du FESPACO" />
+            </label>
+            <label>Badge doré
+              <input className="field" value={colBadge} onChange={e => setColBadge(e.target.value)} placeholder="Ex. Sélection Festival" />
+            </label>
+            <label>Ordre d’affichage
+              <input className="field narrow" type="number" value={colPos} onChange={e => setColPos(Number(e.target.value) || 0)} />
+            </label>
+          </div>
+
+          <label>Sous-titre éditorial (facultatif)
+            <input className="field" value={colSubtitle} onChange={e => setColSubtitle(e.target.value)} placeholder="Ex. Grandes œuvres primées du cinéma africain" />
+          </label>
+
+          <div>
+            <small className="mu">Œuvres publiées à inclure ({selectedTitleIds.length} sélectionnée{selectedTitleIds.length > 1 ? 's' : ''})</small>
+            {allTitles.length === 0 ? (
+              <p className="mu" style={{ marginTop: 6 }}>Publiez d’abord des œuvres dans le catalogue pour les ajouter à une collection.</p>
+            ) : (
+              <div className="chips" style={{ marginTop: 8 }}>
+                {allTitles.map(t => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className={'chip' + (selectedTitleIds.includes(t.id) ? ' on' : '')}
+                    onClick={() => togglePickTitle(t.id)}
+                  >
+                    {t.title} ({t.year})
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <label className="check-inline">
+            <input type="checkbox" checked={colActive} onChange={e => setColActive(e.target.checked)} />
+            <span>Afficher cette collection sur la page d’accueil Kora</span>
+          </label>
+
+          <div className="btns">
+            <button type="submit" className="btn p" disabled={saving}>
+              <Icon n="sparkles" s={17} />
+              {saving ? 'Enregistrement…' : editId ? 'Mettre à jour la collection' : 'Publier la collection'}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <section className="panel">
+        <h2>Collections configurées ({collections.length})</h2>
+        <Table
+          head={['Collection', 'Badge', 'Œuvres', 'Ordre', 'Statut', 'Actions']}
+          empty="Aucune collection éditoriale créée pour le moment."
+          rows={collections.map(c => [
+            <div key={`ct-${c.id}`}>
+              <strong>{c.title}</strong>
+              {c.subtitle && <div className="mu" style={{ fontSize: 12 }}>{c.subtitle}</div>}
+            </div>,
+            <span key={`cb-${c.id}`} className="pill-accent">{c.badge}</span>,
+            `${Array.isArray(c.title_ids) ? c.title_ids.length : 0} œuvre(s)`,
+            String(c.position ?? 0),
+            <span key={`cs-${c.id}`} className={c.active ? 'pill-ok' : 'pill-spec'}>{c.active ? 'Visible' : 'Masquée'}</span>,
+            <div key={`ca-${c.id}`} className="btns flush">
+              <button type="button" className="btn" onClick={() => startEdit(c)}>Modifier</button>
+              <button type="button" className="btn danger" onClick={() => remove(c.id)}>Supprimer</button>
+            </div>
+          ])}
+        />
+      </section>
     </div>
   )
 }

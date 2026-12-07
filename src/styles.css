@@ -2931,3 +2931,419 @@ tbody tr:hover { background: rgba(242, 195, 52, 0.04); }
 .prof-action-btn:hover .prof-action-arrow {
   color: var(--primary);
 }
+
+/* ============================================================================
+   AXES 1–6 + IMPORT TORRENT & MÉTADONNÉES EN LIGNE
+   ============================================================================ */
+
+/* Collections éditoriales & sélections festivals sur l'accueil */
+.collection-shelf {
+  margin-top: 6px;
+}
+.collection-shelf-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 6px clamp(16px, 4vw, 48px) 0;
+}
+
+/* Bandeau chaîne créateur sur la fiche titre + page publique #/chaine/:id */
+.creator-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 16px;
+  margin: 14px 0;
+  border-radius: var(--rad-card);
+  background: var(--s);
+  border: 1px solid var(--line);
+}
+.creator-strip-link {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.creator-strip-link div {
+  display: grid;
+  gap: 2px;
+}
+.creator-mini-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: rgba(242, 195, 52, 0.16);
+  border: 1.5px solid var(--primary);
+  color: var(--primary);
+  font-weight: 800;
+  font-size: 0.9rem;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.verified-dot {
+  color: var(--primary);
+  font-weight: 900;
+}
+
+.channel-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 24px;
+  padding: 28px;
+  border-radius: 20px;
+  background: linear-gradient(135deg, var(--s) 0%, var(--s2) 100%);
+  border: 1px solid var(--line);
+}
+.channel-avatar {
+  width: 92px;
+  height: 92px;
+  border-radius: 50%;
+  background: #2C2410;
+  border: 2.5px solid var(--primary);
+  color: var(--primary);
+  font-size: 2rem;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.channel-hero-body {
+  flex: 1;
+  min-width: 240px;
+}
+.channel-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.channel-title-row h1 {
+  margin: 0;
+}
+.channel-meta {
+  margin: 6px 0 0;
+  color: var(--mu);
+  font-size: 0.95rem;
+}
+.channel-bio {
+  margin: 10px 0 0;
+  max-width: 720px;
+  line-height: 1.55;
+}
+
+/* Écran « Qui regarde Kora ? » au lancement */
+.who-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  background: rgba(14, 13, 10, 0.96);
+  backdrop-filter: blur(18px);
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.who-gate-inner {
+  max-width: 760px;
+  width: 100%;
+  text-align: center;
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+}
+.who-gate-inner h1 {
+  margin: 12px 0 0;
+  font-size: clamp(1.6rem, 3.6vw, 2.4rem);
+  color: #EDEBE4;
+}
+.who-avatars-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 24px;
+  margin-top: 22px;
+}
+.who-avatar-card {
+  background: none;
+  border: 0;
+  color: #EDEBE4;
+  cursor: pointer;
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 8px;
+  transition: transform 0.18s ease;
+}
+.who-avatar-card:hover {
+  transform: translateY(-4px) scale(1.04);
+}
+.who-avatar-ring {
+  position: relative;
+}
+.who-avatar-name {
+  font-weight: 600;
+  font-size: 0.98rem;
+}
+.who-pin-box {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 24px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  width: min(360px, 100%);
+}
+.pin-field {
+  text-align: center;
+  letter-spacing: 0.45em;
+  font-size: 1.35rem;
+  max-width: 180px;
+}
+
+/* Lecteur vidéo : verrouillage écran & double-tap ±10 s */
+.ctl.locked-only {
+  justify-content: flex-start;
+  align-items: center;
+  padding-top: 22px;
+  pointer-events: none;
+}
+.player-lock-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  background: rgba(16, 15, 12, 0.85);
+  border: 1px solid rgba(242, 195, 52, 0.55);
+  color: #EDEBE4;
+  font-weight: 600;
+  font-size: 0.88rem;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+}
+.tap-zone {
+  position: absolute;
+  top: 14%;
+  bottom: 18%;
+  width: 28%;
+  z-index: 3;
+}
+.tap-zone.left { left: 0; }
+.tap-zone.right { right: 0; }
+.tap-ripple {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 6;
+  padding: 12px 20px;
+  border-radius: 999px;
+  background: rgba(16, 15, 12, 0.82);
+  border: 1px solid rgba(242, 195, 52, 0.5);
+  color: #F2C334;
+  font-weight: 800;
+  font-size: 1.05rem;
+  pointer-events: none;
+}
+.tap-ripple.left { left: 10%; }
+.tap-ripple.right { right: 10%; }
+
+/* Importateur .torrent + Galerie d'affiches & métadonnées en ligne */
+.torrent-importer {
+  display: grid;
+  gap: 18px;
+  margin-top: 10px;
+}
+.torrent-drop-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
+}
+.torrent-dropzone {
+  border: 1.5px dashed var(--primary);
+  border-radius: 16px;
+  padding: 22px 18px;
+  background: rgba(242, 195, 52, 0.05);
+  display: grid;
+  justify-items: center;
+  text-align: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 0.18s ease, transform 0.18s ease;
+}
+.torrent-dropzone:hover {
+  background: rgba(242, 195, 52, 0.1);
+  transform: translateY(-1px);
+}
+.torrent-drop-ico {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  background: rgba(242, 195, 52, 0.16);
+  color: var(--primary);
+  display: grid;
+  place-items: center;
+}
+.torrent-search-card {
+  padding: 18px;
+  border-radius: 16px;
+  background: var(--s2);
+  border: 1px solid var(--line);
+  display: grid;
+  align-content: start;
+  gap: 10px;
+}
+.torrent-candidates {
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+}
+.torrent-cover-section {
+  display: grid;
+  grid-template-columns: 160px 1fr;
+  gap: 18px;
+  padding: 16px;
+  border-radius: 16px;
+  background: var(--s2);
+  border: 1px solid var(--line);
+}
+@media (max-width: 680px) {
+  .torrent-cover-section {
+    grid-template-columns: 1fr;
+  }
+}
+.torrent-cover-preview {
+  display: grid;
+  gap: 8px;
+  align-content: start;
+}
+.torrent-cover-preview img {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+}
+.torrent-cover-empty {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  border-radius: 12px;
+  border: 1px dashed var(--line);
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 12px;
+  color: var(--mu);
+  font-size: 0.8rem;
+}
+.small-full-btn {
+  width: 100%;
+  justify-content: center;
+  font-size: 0.78rem;
+  padding: 7px 10px;
+}
+.torrent-poster-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.torrent-poster-choice {
+  background: var(--s);
+  border: 2px solid transparent;
+  border-radius: 10px;
+  padding: 4px;
+  cursor: pointer;
+  display: grid;
+  gap: 4px;
+  text-align: left;
+  color: var(--tx);
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.torrent-poster-choice:hover {
+  transform: translateY(-2px);
+  border-color: rgba(242, 195, 52, 0.5);
+}
+.torrent-poster-choice.on {
+  border-color: var(--primary);
+}
+.torrent-poster-choice img {
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 7px;
+}
+.torrent-poster-choice span {
+  font-size: 0.72rem;
+  color: var(--mu);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.torrent-video-box {
+  padding: 16px;
+  border-radius: 14px;
+  background: var(--s2);
+  border: 1px solid var(--line);
+  display: grid;
+  gap: 12px;
+}
+.torrent-file-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(47, 158, 60, 0.14);
+  color: #53C462;
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+.torrent-ep-list {
+  display: grid;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.torrent-ep-row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--s);
+  border: 1px solid var(--line);
+}
+.row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.check-inline {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+}
+.dl-progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+.dl-progress-fill {
+  height: 100%;
+  background: var(--primary);
+  transition: width 0.2s ease;
+}

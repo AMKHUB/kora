@@ -25,7 +25,7 @@ const STOP_WORDS = new Set([
   'un', 'une', 'et', 'ou', 'en', 'au', 'aux', 'sur', 'avec', 'dans', 'pour'
 ])
 
-const NOISE_TOKEN_RX = /\b(2160p|1440p|1080p|720p|480p|360p|4k|uhd|fhd|hd|h264|x264|h265|x265|hevc|aac|60fps|30fps|25fps|24fps|mp4|webm|mov|m4v|199\d|20[0-3]\d)\b/gi
+const NOISE_TOKEN_RX = /\b(2160p|1440p|1080p|720p|480p|360p|4k|uhd|fhd|hd|h264|x264|h265|x265|hevc|aac|60fps|30fps|25fps|24fps|mp4|webm|mov|m4v|mkv|199\d|20[0-3]\d)\b/gi
 
 function normalizeText(raw: string): string {
   return String(raw || '')
@@ -94,7 +94,7 @@ function parseVideoFilename(fileName: string) {
 }
 
 export function isVideoFile(file: File): boolean {
-  return (file.type && file.type.startsWith('video/')) || /\.(mp4|webm|mov|m4v)$/i.test(file.name)
+  return (file.type && file.type.startsWith('video/')) || /\.(mp4|webm|mov|m4v|mkv)$/i.test(file.name)
 }
 
 export function matchFilesToEpisodes(

@@ -254,6 +254,60 @@ export function Home() {
     ...(cat.rows.africa || [])
   ])]
 
+  // Axe 1 : Recommandations personnalisées (« Recommandé pour <Profil> » & « Parce que vous avez aimé… »)
+  const { recommendedIds, seedLikedItem, becauseYouLikedIds } = useMemo(() => {
+    if (!session) return { recommendedIds: [] as number[], seedLikedItem: null as Item | null, becauseYouLikedIds: [] as number[] }
+    const dislikedIds = new Set(Object.entries(profile.rate || {}).filter(([, v]) => v === 'no').map(([k]) => Number(k)))
+    const likedItems = items.filter(i => {
+      const r = profile.rate?.[i.id]
+      return r === 'love' || r === 'like' || profile.list.includes(i.id) || (profile.hist[i.id] || 0) > 120
+    })
+    if (!likedItems.length) return { recommendedIds: [] as number[], seedLikedItem: null as Item | null, becauseYouLikedIds: [] as number[] }
+
+    const genreScore = new Map<string, number>()
+    const countryScore = new Map<string, number>()
+    const dirSet = new Set<string>()
+    for (const li of likedItems) {
+      const weight = profile.rate?.[li.id] === 'love' ? 3 : 2
+      li.genres.forEach(g => genreScore.set(g, (genreScore.get(g) || 0) + weight))
+      countryScore.set(li.country, (countryScore.get(li.country) || 0) + 1)
+      if (li.director) dirSet.add(li.director)
+    }
+
+    const alreadyRatedOrWatched = new Set([
+      ...Object.keys(profile.hist).map(Number).filter(id => (profile.hist[id] || 0) > 300),
+      ...dislikedIds
+    ])
+
+    const scored = items
+      .filter(i => !alreadyRatedOrWatched.has(i.id))
+      .map(i => {
+        let s = 0
+        i.genres.forEach(g => { s += genreScore.get(g) || 0 })
+        s += countryScore.get(i.country) || 0
+        if (i.director && dirSet.has(i.director)) s += 3
+        if (i.isNew) s += 0.5
+        return { id: i.id, s }
+      })
+      .filter(x => x.s > 0)
+      .sort((a, b) => b.s - a.s)
+      .slice(0, 12)
+      .map(x => x.id)
+
+    const explicitLoved = items.find(i => profile.rate?.[i.id] === 'love') || items.find(i => profile.rate?.[i.id] === 'like') || likedItems[0]
+    const becauseIds = explicitLoved
+      ? items
+          .filter(i => i.id !== explicitLoved.id && !dislikedIds.has(i.id) && (
+            i.genres.some(g => explicitLoved.genres.includes(g)) ||
+            (explicitLoved.director && i.director === explicitLoved.director)
+          ))
+          .slice(0, 10)
+          .map(i => i.id)
+      : []
+
+    return { recommendedIds: scored, seedLikedItem: explicitLoved || null, becauseYouLikedIds: becauseIds }
+  }, [session, items, profile.rate, profile.list, profile.hist])
+
   const filteredItems = filter === 'all'
     ? []
     : filter === 'mali'
@@ -263,6 +317,12 @@ export function Home() {
         : items.filter(i => i.type === filter)
 
   const heroSaved = profile.hist[hero.id] || 0
+  const heroLastEp = hero.seasons ? profile.lastEp?.[hero.id] : undefined
+  const heroPlayHref = !session
+    ? '#/connexion'
+    : heroLastEp
+      ? `#/lire/${hero.id}?s=${heroLastEp.s}&e=${heroLastEp.e}`
+      : `#/lire/${hero.id}`
 
   return (
     <>
@@ -284,9 +344,15 @@ export function Home() {
           </p>
           <p className="clip">{hero.synopsis}</p>
           <div className="btns">
-            <a className="btn p" href={session ? `#/lire/${hero.id}` : '#/connexion'}>
+            <a className="btn p" href={heroPlayHref}>
               <Icon n={session ? 'play' : 'lock'} s={18} />
-              {!session ? 'Lire' : heroSaved > 30 ? `Reprendre (${fmtShort(heroSaved)})` : 'Lire'}
+              {!session
+                ? 'Lire'
+                : heroLastEp
+                  ? `Reprendre S${heroLastEp.s} · Ép. ${heroLastEp.e}`
+                  : heroSaved > 30
+                    ? `Reprendre (${fmtShort(heroSaved)})`
+                    : 'Lire'}
             </a>
             <a className="btn" href={`#/titre/${hero.id}`}><Icon n="info" s={18} />Plus d’infos</a>
           </div>
@@ -350,6 +416,21 @@ export function Home() {
         ) : (
           <>
             <Row title="Continuer à regarder" ids={cont} showProgress />
+            {recommendedIds.length > 0 && (
+              <Row title={`Recommandé pour ${profile.name}`} ids={recommendedIds} />
+            )}
+            {seedLikedItem && becauseYouLikedIds.length > 0 && (
+              <Row title={`Parce que vous avez aimé « ${seedLikedItem.title} »`} ids={becauseYouLikedIds} />
+            )}
+            {(cat.collections || []).map(col => (
+              <div key={col.id} className="collection-shelf">
+                <div className="collection-shelf-head">
+                  <span className="pill-accent">{col.badge || 'Sélection'}</span>
+                  {col.subtitle && <span className="mu">{col.subtitle}</span>}
+                </div>
+                <Row title={col.title} ids={col.titleIds} />
+              </div>
+            ))}
             <Row title="Top 10 sur Kora" ids={cat.rows.top10 || []} ranked />
             <Row title="Tendances du moment" ids={cat.rows.trending || []} action={{ label: 'Tout explorer', href: '#/explorer' }} />
             <Row title="Nouveautés" ids={cat.rows.new || []} />
@@ -846,9 +927,14 @@ export function MyList({ q }: { q?: URLSearchParams }) {
    FICHE DÉTAILLÉE — Film, Série, Documentaire, Court-métrage
    ============================================================================ */
 export function Detail({ id }: { id: number }) {
-  const { byId, items, profile, rate, toast, submitReport, session, isPremium, hasRental, requireAuth } = useApp()
+  const {
+    st, byId, items, profile, rate, toast, submitReport, session,
+    isPremium, canDownload, hasRental, requireAuth, toggleFollowCreator
+  } = useApp()
+  const { records: offlineRecords } = useOfflineDownloads(session?.user.id)
   const it = byId(id)
   const [season, setSeason] = useState(1)
+  const [seasonDlBusy, setSeasonDlBusy] = useState(false)
   const [reportOpen, setReportOpen] = useState(false)
   const [rentOpen, setRentOpen] = useState(false)
   const [reason, setReason] = useState('Problème de lecture vidéo ou audio')
@@ -868,11 +954,47 @@ export function Detail({ id }: { id: number }) {
   const dir = items.filter(i => i.id !== id && i.director && i.director === it.director).map(i => i.id)
   const ctry = items.filter(i => i.id !== id && i.country === it.country && !dir.includes(i.id)).map(i => i.id)
   const savedPos = profile.hist[id] || 0
-  const savedPct = savedPos && it.dur ? Math.min(98, Math.round((savedPos / (it.dur * 60)) * 100)) : 0
+  const lastEp = it.seasons ? profile.lastEp?.[id] : undefined
+  const resumeEpSec = lastEp ? (profile.epHist?.[`${id}:${lastEp.s}:${lastEp.e}`] || savedPos) : savedPos
+  const savedPct = resumeEpSec && it.dur ? Math.min(98, Math.round((resumeEpSec / (it.dur * 60)) * 100)) : 0
+  const followingCreator = Boolean(it.creatorId && st.followedCreators.includes(it.creatorId))
 
   const episodes: Episode[] = it.seasons
     ? (it.episodesBySeason?.[season] || Array.from({ length: 6 }, (_, k) => ({ number: k + 1, title: `Épisode ${k + 1}`, duration_min: it.dur })))
     : []
+
+  const downloadFullSeason = async () => {
+    if (!requireAuth('télécharger toute la saison hors connexion')) return
+    if (!canDownload) {
+      toast('Le téléchargement hors connexion d’une saison est inclus dès le Pass Week-end ou Kora Premium.', 'info')
+      location.hash = '#/abonnement'
+      return
+    }
+    const missing = episodes.filter(e => !offlineRecords.some(r => r.downloadKey === buildDownloadKey(it.id, season, e.number)))
+    if (!missing.length) {
+      toast(`Toute la saison ${season} est déjà enregistrée hors connexion !`, 'ok')
+      return
+    }
+    setSeasonDlBusy(true)
+    toast(`Téléchargement de la saison ${season} (${missing.length} épisode${missing.length > 1 ? 's' : ''}) lancé…`, 'info')
+    let doneCount = 0
+    for (const ep of missing) {
+      const r = await startOfflineDownload({
+        accountId: session!.user.id,
+        item: it,
+        seasonNum: season,
+        episodeNum: ep.number,
+        episodeId: ep.id,
+        episodeTitle: ep.title,
+        periodEnd: st.periodEnd
+      })
+      if (r.ok) doneCount++
+    }
+    setSeasonDlBusy(false)
+    if (doneCount > 0) {
+      toast(`${doneCount} épisode${doneCount > 1 ? 's' : ''} de la saison ${season} prêt${doneCount > 1 ? 's' : ''} hors connexion !`, 'ok')
+    }
+  }
 
   const share = async () => {
     const shareUrl = buildShareLink(it.id)
@@ -922,7 +1044,34 @@ export function Detail({ id }: { id: number }) {
         {savedPct > 0 && (
           <div className="detail-prog">
             <div className="ep-prog"><span style={{ width: `${savedPct}%` }} /></div>
-            <small className="mu">Reprise à {fmtShort(savedPos)} ({savedPct} %)</small>
+            <small className="mu">
+              {lastEp
+                ? `Reprise S${lastEp.s} · Épisode ${lastEp.e} à ${fmtShort(resumeEpSec)} (${savedPct} %)`
+                : `Reprise à ${fmtShort(savedPos)} (${savedPct} %)`}
+            </small>
+          </div>
+        )}
+
+        {it.creatorId && (
+          <div className="creator-strip">
+            <a className="creator-strip-link" href={`#/chaine/${encodeURIComponent(it.creatorId)}`}>
+              <span className="creator-mini-avatar">{(it.creatorName || it.director || 'K').slice(0, 2).toUpperCase()}</span>
+              <div>
+                <strong>
+                  {it.creatorName || it.director || 'Chaîne créateur'}
+                  {it.creatorVerified && <span className="verified-dot" title="Chaîne vérifiée"> ✓</span>}
+                </strong>
+                <small className="mu">Voir toutes les œuvres de cette chaîne →</small>
+              </div>
+            </a>
+            <button
+              type="button"
+              className={'btn ' + (followingCreator ? 'active-btn' : '')}
+              onClick={() => toggleFollowCreator(it.creatorId!, it.creatorName || it.director)}
+            >
+              <Icon n={followingCreator ? 'check' : 'bell'} s={16} />
+              {followingCreator ? 'Abonné' : 'Suivre'}
+            </button>
           </div>
         )}
 
@@ -933,9 +1082,24 @@ export function Detail({ id }: { id: number }) {
               Avant-première à venir · Voir la bande-annonce
             </a>
           ) : (
-            <a className="btn p" href={session ? (it.seasons ? `#/lire/${id}?s=${season}&e=1` : `#/lire/${id}`) : '#/connexion'}>
+            <a
+              className="btn p"
+              href={
+                session
+                  ? (it.seasons
+                      ? `#/lire/${id}?s=${lastEp ? lastEp.s : season}&e=${lastEp ? lastEp.e : 1}`
+                      : `#/lire/${id}`)
+                  : '#/connexion'
+              }
+            >
               <Icon n={session ? 'play' : 'lock'} s={18} />
-              {!session ? 'Se connecter pour lire' : savedPos > 30 ? 'Reprendre la lecture' : 'Lire'}
+              {!session
+                ? 'Se connecter pour lire'
+                : lastEp
+                  ? `Reprendre S${lastEp.s} · Ép. ${lastEp.e}`
+                  : savedPos > 30
+                    ? 'Reprendre la lecture'
+                    : 'Lire'}
             </a>
           )}
           <a className="btn" href={session ? `#/lire/${id}?t=1` : '#/connexion'}><Icon n="film" s={18} />Bande-annonce</a>
@@ -1017,14 +1181,25 @@ export function Detail({ id }: { id: number }) {
 
         {it.seasons && (
           <section className="seasons-sec">
-            <div className="row-head">
+            <div className="row-head" style={{ flexWrap: 'wrap', gap: 10 }}>
               <h2>Épisodes</h2>
-              <div className="chips">
+              <div className="chips" style={{ alignItems: 'center' }}>
                 {Array.from({ length: it.seasons }, (_, k) => k + 1).map(s => (
                   <button key={s} type="button" className={'chip' + (s === season ? ' on' : '')} onClick={() => setSeason(s)}>
                     Saison {s}
                   </button>
                 ))}
+                {!upcomingPremiere && episodes.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn dl-btn compact"
+                    disabled={seasonDlBusy}
+                    onClick={downloadFullSeason}
+                  >
+                    <Icon n="down" s={15} />
+                    {seasonDlBusy ? 'Saison en cours…' : `Télécharger la saison ${season}`}
+                  </button>
+                )}
               </div>
             </div>
             <ol className="eps">
@@ -1435,7 +1610,7 @@ const SETTINGS_COUNTRIES = [
 export function Settings() {
   const {
     st, set, setTheme, session, profile, signOut, updateAccount,
-    clearHistory, revokeDevice, markNotificationsRead, unreadCount, toast
+    clearHistory, revokeDevice, markNotificationsRead, enableDeviceAlerts, unreadCount, toast
   } = useApp()
   const [sec, setSec] = useState<SettingsSectionId>('account')
   const [searchQ, setSearchQ] = useState('')
@@ -1904,6 +2079,27 @@ export function Settings() {
                 )}
               </div>
               <div className="cr-card">
+                <div className="cr-row">
+                  <div className="cr-row-left">
+                    <span className="cr-row-icon"><Icon n="bell" s={18} /></span>
+                    <div className="cr-row-text">
+                      <strong>Alertes de nouvelles sorties sur cet appareil</strong>
+                      <small className="mu">Recevoir une alerte instantanée lors des sorties des chaînes suivies et des avant-premières</small>
+                    </div>
+                  </div>
+                  <div className="cr-row-ctrl">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(st.deviceAlerts)}
+                      className={'cr-switch' + (st.deviceAlerts ? ' on' : '')}
+                      onClick={() => enableDeviceAlerts(!st.deviceAlerts)}
+                      aria-label="Alertes de nouvelles sorties sur cet appareil"
+                    >
+                      <span />
+                    </button>
+                  </div>
+                </div>
                 {!st.notifications.length ? (
                   <div className="cr-row">
                     <span className="mu">Aucune notification pour le moment.</span>

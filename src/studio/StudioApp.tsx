@@ -3,6 +3,7 @@ import { apiGet, apiPost, authErrorMessage, AuthUser, consumeAuthRedirectTokens,
 import { GoogleAuthButton } from '../auth'
 import { LIGDICASH_COUNTRIES } from '../billing'
 import { isVideoFile, matchFilesToEpisodes, probeVideoDurationMin } from '../episodeMatcher'
+import { StudioTorrentApplyPayload, TorrentAndMetadataImporter } from '../TorrentImporter'
 import { Icon, MaintenancePage, Select } from '../ui'
 
 function KoraStudioIcon({ size = 34 }: { size?: number }) {
@@ -46,6 +47,12 @@ type EpisodeDraft = {
   file?: File
   videoPreviewUrl?: string
   hasUploadedVideo?: boolean
+  webSeedUrl?: string
+  sizeBytes?: number
+  subFile?: File | null
+  subLang?: string
+  aiSubBusy?: boolean
+  aiSubMsg?: string
 }
 
 type StudioTitle = {
@@ -516,9 +523,16 @@ export default function StudioApp() {
                       <h1>Bonjour, {channel.channel_name}</h1>
                       <p className="mu">Gérez vos publications, mettez en ligne vos films et séries et suivez vos performances.</p>
                     </div>
-                    <button type="button" className="btn accent" onClick={startNewUpload}>
-                      <Icon n="upload" s={18} />Téléverser une œuvre
-                    </button>
+                    <div className="btns flush">
+                      {user?.id && (
+                        <a className="btn" href={`/#/chaine/${encodeURIComponent(user.id)}`} target="_blank" rel="noopener noreferrer">
+                          <Icon n="tv" s={17} />Ma chaîne publique ↗
+                        </a>
+                      )}
+                      <button type="button" className="btn accent" onClick={startNewUpload}>
+                        <Icon n="upload" s={18} />Téléverser une œuvre
+                      </button>
+                    </div>
                   </div>
 
                   <div className="tt-kpi-grid">
@@ -662,6 +676,11 @@ export default function StudioApp() {
                     </label>
                     <div className="btns">
                       <button type="submit" className="btn p">Enregistrer la chaîne</button>
+                      {user?.id && (
+                        <a className="btn" href={`/#/chaine/${encodeURIComponent(user.id)}`} target="_blank" rel="noopener noreferrer">
+                          Voir ma chaîne publique sur Kora ↗
+                        </a>
+                      )}
                     </div>
                   </form>
                 </section>
@@ -983,6 +1002,8 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   const [backdropFile, setBackdropFile] = useState<File | null>(null)
   const [mainVideoFile, setMainVideoFile] = useState<File | null>(null)
   const [mainVideoPreview, setMainVideoPreview] = useState('')
+  const [mainWebSeedUrl, setMainWebSeedUrl] = useState('')
+  const [torrentOpen, setTorrentOpen] = useState(false)
   const [subFile, setSubFile] = useState<File | null>(null)
   const [subLang, setSubLang] = useState('fr')
   const [aiSubBusy, setAiSubBusy] = useState(false)
@@ -1107,9 +1128,51 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   }
 
   const handleMainVideo = (file: File | undefined) => {
-    if (!file || !file.type.startsWith('video/')) return
+    if (!file || !isVideoFile(file)) return
     setMainVideoFile(file)
     setMainVideoPreview(URL.createObjectURL(file))
+  }
+
+  const applyTorrentPayload = (p: StudioTorrentApplyPayload) => {
+    setTitle(p.title)
+    setType(p.type)
+    setYear(String(p.year || new Date().getFullYear()))
+    setDur(String(p.duration_min || 45))
+    if (p.country) setCountry(p.country)
+    if (p.director) setDirector(p.director)
+    if (p.genres?.length) setGenres(p.genres)
+    setSynShort(p.synopsis_short || '')
+    setSynLong(p.synopsis_long || '')
+    if (p.poster_url) {
+      setPosterFile(null)
+      setPosterUrl(p.poster_url)
+      if (!backdropUrl) {
+        setBackdropFile(null)
+        setBackdropUrl(p.poster_url)
+      }
+    }
+    setMainWebSeedUrl(p.mainWebSeedUrl || '')
+    if (p.mainVideoFile) {
+      setMainVideoFile(p.mainVideoFile)
+      setMainVideoPreview(URL.createObjectURL(p.mainVideoFile))
+    }
+    if (p.type === 'series' && p.episodes.length > 0) {
+      setEpisodes(p.episodes.map((ep, idx) => ({
+        localId: `ep-tor-${Date.now()}-${idx}`,
+        season: ep.season,
+        number: ep.number,
+        title: ep.title,
+        synopsis: ep.synopsis || '',
+        duration_min: ep.duration_min || 42,
+        intro_end_sec: 75,
+        file: ep.videoFile || undefined,
+        videoPreviewUrl: ep.videoFile ? URL.createObjectURL(ep.videoFile) : undefined,
+        webSeedUrl: ep.webSeedUrl || undefined,
+        sizeBytes: ep.sizeBytes || 0
+      })))
+    }
+    setTorrentOpen(false)
+    setYtImportMsg('Fiche, page de couverture et vidéos importées depuis votre .torrent ! Vous pouvez ajuster les détails ou publier directement.')
   }
 
   const addEpisodeRow = (seasonNum?: number) => {
@@ -1201,6 +1264,8 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
             synopsis: ep.synopsis,
             duration_min: ep.duration_min,
             intro_end_sec: ep.intro_end_sec,
+            webSeedUrl: ep.webSeedUrl,
+            sizeBytes: ep.sizeBytes,
             videoAsset
           })
           setProgressPct(45 + Math.round(((i + 1) / Math.max(1, episodes.length)) * 35))
@@ -1234,9 +1299,33 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         poster_url: finalPoster,
         backdrop_url: finalBackdrop,
         episodes: epPayloads,
-        mainVideoAsset
+        mainVideoAsset,
+        mainWebSeedUrl: mainWebSeedUrl || undefined
       })
       if (!saveRes.ok) throw new Error(saveRes.data.error || 'Erreur lors de la sauvegarde.')
+
+      // Sous-titres par épisode (.vtt/.srt) pour les séries
+      if (type === 'series' && saveRes.data?.id && Array.isArray(saveRes.data.episodes)) {
+        const epSubTasks = episodes.filter(e => e.subFile)
+        for (const ep of epSubTasks) {
+          const mapped = saveRes.data.episodes.find((m: any) => m.localId === ep.localId)
+          const epDbId = mapped?.dbId || ep.dbId
+          if (!epDbId || !ep.subFile) continue
+          setStatusMsg(`Synchronisation sous-titres S${ep.season}E${ep.number}…`)
+          const vttText = await ep.subFile.text()
+          const langCode = ep.subLang || 'fr'
+          const label = LANGS.find(([c]) => c === langCode)?.[1] || 'Français'
+          await apiPost('/api/subtitles?action=save', {
+            titleId: saveRes.data.id,
+            episodeId: epDbId,
+            languageCode: langCode,
+            languageLabel: label,
+            content: vttText,
+            offsetMs: 0,
+            source: 'upload'
+          })
+        }
+      }
 
       // Si un fichier de sous-titres .vtt/.srt a été joint, on l'enregistre et le synchronise automatiquement
       if (subFile && saveRes.data?.id) {
@@ -1299,6 +1388,26 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         <div className="panel form" style={{ maxWidth: 'none' }}>
           {step === 1 && (
             <>
+              {!initial && (
+                <div className="ep-studio-item" style={{ marginBottom: 8 }}>
+                  <div className="ep-studio-head">
+                    <strong><Icon n="magnet" s={16} /> Importer depuis un fichier .torrent (+ affiche & synopsis auto)</strong>
+                    <button type="button" className="btn" onClick={() => setTorrentOpen(o => !o)}>
+                      {torrentOpen ? 'Refermer' : 'Ouvrir l’import .torrent'}
+                    </button>
+                  </div>
+                  <p className="mu" style={{ fontSize: '0.84rem' }}>
+                    Chargez un fichier <code>.torrent</code> pour détecter le titre et les épisodes, rechercher automatiquement la page de couverture et le synopsis en ligne, puis téléverser vos vidéos.
+                  </p>
+                  {torrentOpen && (
+                    <TorrentAndMetadataImporter
+                      mode="studio"
+                      onStudioApply={applyTorrentPayload}
+                    />
+                  )}
+                </div>
+              )}
+
               {!initial && (
                 <div className="ep-studio-item" style={{ marginBottom: 4 }}>
                   <div className="ep-studio-head">
@@ -1537,7 +1646,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
                     <div className="dropzone compact">
                       <input
                         type="file"
-                        accept="video/mp4,video/webm,video/quicktime"
+                        accept="video/*,.mkv,.m4v"
                         onChange={e => {
                           const f = e.target.files?.[0]
                           if (f) updateEpisode(ep.localId, { file: f, videoPreviewUrl: URL.createObjectURL(f) })
@@ -1546,15 +1655,63 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
                       />
                       {ep.file ? (
                         <span className="pill-ok">Vidéo sélectionnée : {ep.file.name} ({Math.max(1, Math.round(ep.file.size / 1048576))} Mo)</span>
-                      ) : ep.hasUploadedVideo ? (
-                        <span className="pill-ok">Vidéo déjà en ligne · cliquez pour remplacer</span>
+                      ) : ep.hasUploadedVideo || ep.webSeedUrl ? (
+                        <span className="pill-ok">{ep.webSeedUrl ? 'Flux vidéo direct issu du .torrent prêt' : 'Vidéo déjà en ligne'} · cliquez pour remplacer</span>
                       ) : (
                         <>
                           <strong>Déposez ou choisissez la vidéo de l’épisode</strong>
-                          <span className="mu">Formats acceptés : MP4, WebM ou MOV</span>
+                          <span className="mu">Formats acceptés : MP4, MKV, WebM ou MOV</span>
                         </>
                       )}
                     </div>
+
+                    <div className="btns flush" style={{ marginTop: 8, alignItems: 'center' }}>
+                      <Select
+                        value={ep.subLang || 'fr'}
+                        onChange={e => updateEpisode(ep.localId, { subLang: e.target.value })}
+                        aria-label={`Langue sous-titres S${ep.season}E${ep.number}`}
+                        style={{ minHeight: 34, minWidth: 130 }}
+                      >
+                        {LANGS.map(([c, n]) => <option key={c} value={c}>{n}</option>)}
+                      </Select>
+                      <label className="btn" style={{ cursor: 'pointer', minHeight: 34, padding: '5px 10px', fontSize: '0.82rem' }}>
+                        <Icon n="captions" s={15} />
+                        <span>{ep.subFile ? `Sous-titres : ${ep.subFile.name}` : 'Sous-titres (.vtt/.srt)'}</span>
+                        <input
+                          type="file"
+                          accept=".vtt,.srt,text/vtt,text/plain"
+                          style={{ display: 'none' }}
+                          onChange={e => updateEpisode(ep.localId, { subFile: e.target.files?.[0] || null })}
+                        />
+                      </label>
+                      {initial?.id && ep.dbId && (
+                        <button
+                          type="button"
+                          className="btn"
+                          style={{ minHeight: 34, padding: '5px 10px', fontSize: '0.82rem' }}
+                          disabled={Boolean(ep.aiSubBusy)}
+                          onClick={async () => {
+                            const langCode = ep.subLang || 'fr'
+                            const label = LANGS.find(([c]) => c === langCode)?.[1] || 'Français'
+                            updateEpisode(ep.localId, { aiSubBusy: true, aiSubMsg: 'Synchronisation IA en cours…' })
+                            const r = await apiPost<{ cues?: number; error?: string }>('/api/subtitles?action=generate', {
+                              titleId: initial.id,
+                              episodeId: ep.dbId,
+                              languageCode: langCode,
+                              languageLabel: label
+                            })
+                            updateEpisode(ep.localId, {
+                              aiSubBusy: false,
+                              aiSubMsg: r.ok ? `Sous-titres ${label} synchronisés (${r.data.cues || 0} répliques) !` : (r.data.error || 'Synchronisation indisponible.')
+                            })
+                          }}
+                        >
+                          <Icon n="sparkles" s={15} />
+                          {ep.aiSubBusy ? 'Synchro…' : 'Synchro IA voix'}
+                        </button>
+                      )}
+                    </div>
+                    {ep.aiSubMsg && <small className="mu">{ep.aiSubMsg}</small>}
                   </div>
                 ))}
                 <div className="btns">

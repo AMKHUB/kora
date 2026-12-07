@@ -14,7 +14,12 @@ import {
   validateUploadMeta
 } from '../server/supabaseServer.js'
 import { createR2UploadUrl, isR2Configured } from '../server/r2Storage.js'
-import { fetchYoutubeImportPreview, mirrorExternalImageToSupabase } from '../server/catalogImporter.js'
+import {
+  fetchYoutubeImportPreview,
+  mirrorExternalImageToSupabase,
+  parseTorrentBuffer,
+  searchOnlineMetadata
+} from '../server/catalogImporter.js'
 
 export default async function handler(req, res) {
   const ctx = await getSessionContext(req, res)
@@ -89,6 +94,63 @@ export default async function handler(req, res) {
 
   let body
   try { body = await readJsonBody(req) } catch (e) { return safeError(res, e.status || 400, 'Requête invalide.', e) }
+
+  if (action === 'parse-torrent') {
+    if (!enforceRateLimit(req, res, 'studio_torrent', 20, 10 * 60_000, uid)) return
+    try {
+      const b64 = String(body.torrentBase64 || '').trim()
+      if (!b64) return sendJson(res, 400, { error: 'Fichier .torrent manquant.' })
+      const torrent = parseTorrentBuffer(Buffer.from(b64, 'base64'))
+      const search = await searchOnlineMetadata(torrent.cleanTitle, torrent.inferredType)
+      const folder = `creator/${uid}`
+      const mirroredPoster = search.best.poster_url
+        ? await mirrorExternalImageToSupabase(db, search.best.poster_url, folder)
+        : ''
+      return sendJson(res, 200, {
+        torrent,
+        metadata: {
+          ...search.best,
+          poster_url: mirroredPoster || search.best.poster_url
+        },
+        posters: search.posters,
+        candidates: search.candidates
+      })
+    } catch (e) {
+      return sendJson(res, 400, { error: e?.message || 'Impossible de lire ce fichier .torrent.' })
+    }
+  }
+
+  if (action === 'search-metadata') {
+    if (!enforceRateLimit(req, res, 'studio_meta_search', 30, 10 * 60_000, uid)) return
+    try {
+      const query = String(body.query || '').trim()
+      const typeHint = String(body.typeHint || 'auto')
+      const search = await searchOnlineMetadata(query, typeHint)
+      const folder = `creator/${uid}`
+      const mirroredPoster = search.best.poster_url
+        ? await mirrorExternalImageToSupabase(db, search.best.poster_url, folder)
+        : ''
+      return sendJson(res, 200, {
+        metadata: {
+          ...search.best,
+          poster_url: mirroredPoster || search.best.poster_url
+        },
+        posters: search.posters,
+        candidates: search.candidates
+      })
+    } catch (e) {
+      return sendJson(res, 400, { error: e?.message || 'Recherche de couverture et synopsis indisponible.' })
+    }
+  }
+
+  if (action === 'mirror-poster') {
+    if (!enforceRateLimit(req, res, 'studio_mirror_poster', 40, 10 * 60_000, uid)) return
+    const rawUrl = String(body.url || '').trim()
+    if (!rawUrl) return sendJson(res, 400, { error: 'URL d’affiche manquante.' })
+    const mirrored = await mirrorExternalImageToSupabase(db, rawUrl, `creator/${uid}`)
+    if (!mirrored) return sendJson(res, 400, { error: 'Impossible d’importer cette image de couverture.' })
+    return sendJson(res, 200, { poster_url: mirrored })
+  }
 
   if (action === 'import-youtube-preview') {
     if (!enforceRateLimit(req, res, 'studio_import', 15, 10 * 60_000, uid)) return
@@ -327,6 +389,15 @@ export default async function handler(req, res) {
               mime: String(ep.videoAsset.mime || 'video/mp4').slice(0, 40),
               status: 'ready'
             })
+          } else if (ep.webSeedUrl && isSafeMediaUrl(ep.webSeedUrl)) {
+            await db.from('video_assets').delete().eq('episode_id', epId)
+            await db.from('video_assets').insert({
+              episode_id: epId,
+              hls_url: String(ep.webSeedUrl).trim(),
+              size_bytes: Math.max(0, Number(ep.sizeBytes) || 0),
+              mime: 'video/mp4',
+              status: 'ready'
+            })
           }
         }
       }
@@ -339,6 +410,20 @@ export default async function handler(req, res) {
         mime: String(body.mainVideoAsset.mime || 'video/mp4').slice(0, 40),
         status: 'ready'
       })
+    } else if (body.mainWebSeedUrl && isSafeMediaUrl(body.mainWebSeedUrl)) {
+      await db.from('video_assets').delete().eq('title_id', tid)
+      await db.from('video_assets').insert({
+        title_id: tid,
+        hls_url: String(body.mainWebSeedUrl).trim(),
+        size_bytes: 0,
+        mime: 'video/mp4',
+        status: 'ready'
+      })
+    }
+
+    if (status === 'published') {
+      const epLabel = payload.type === 'series' && rawEpisodes.length ? `${rawEpisodes.length} épisode(s)` : null
+      await db.rpc('notify_release_followers', { p_title_id: tid, p_episode_label: epLabel }).catch(() => {})
     }
 
     return sendJson(res, 200, { id: tid, episodes: episodeMap })
@@ -355,6 +440,9 @@ export default async function handler(req, res) {
     }
     const { error } = await db.from('titles').update({ status: next, updated_at: new Date().toISOString() }).eq('id', id).eq('creator_id', uid)
     if (error) return safeError(res, 400, 'Impossible de modifier la visibilité.', error)
+    if (next === 'published') {
+      await db.rpc('notify_release_followers', { p_title_id: id, p_episode_label: null }).catch(() => {})
+    }
     return sendJson(res, 200, { ok: true })
   }
 

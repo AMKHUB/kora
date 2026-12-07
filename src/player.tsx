@@ -3,6 +3,7 @@ import Hls from 'hls.js'
 import { apiPost } from './api'
 import { buildDownloadKey, openOfflinePlayback } from './offline'
 import { Episode, Item, useApp } from './store'
+import { DownloadButton } from './pages'
 import { Icon, Meta, Poster } from './ui'
 
 type SubtitleTrack = {
@@ -119,7 +120,11 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
   const [voiceBoost, setVoiceBoost] = useState(false)
   const [streamErr, setStreamErr] = useState<{ code: number; msg: string } | null>(null)
   const [hlsLevels, setHlsLevels] = useState<string[]>([])
+  const [hlsAudioTracks, setHlsAudioTracks] = useState<{ idx: number; label: string }[]>([])
   const [activeBitrate, setActiveBitrate] = useState('')
+  const [screenLocked, setScreenLocked] = useState(false)
+  const [tapFeedback, setTapFeedback] = useState<'left' | 'right' | null>(null)
+  const lastTapRef = useRef<{ side: 'left' | 'right'; at: number }>({ side: 'left', at: 0 })
   const total = src && dur ? dur : initialDuration
 
   const savedPos = trailer
@@ -351,6 +356,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
     hlsRef.current?.destroy()
     hlsRef.current = null
     setHlsLevels([])
+    setHlsAudioTracks([])
     setActiveBitrate('')
 
     const isHls = /\.m3u8(\?|$)/i.test(src)
@@ -374,7 +380,21 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         const lvls = hls.levels.map(l => `${l.height}p`).reverse()
         setHlsLevels(['Auto', ...new Set(lvls)])
+        if (Array.isArray(hls.audioTracks) && hls.audioTracks.length > 1) {
+          setHlsAudioTracks(hls.audioTracks.map((at, idx) => ({
+            idx,
+            label: at.name || at.lang || `Piste ${idx + 1}`
+          })))
+        }
         if (play && !isAdActive) v.play().catch(() => setPlay(false))
+      })
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, () => {
+        if (Array.isArray(hls.audioTracks) && hls.audioTracks.length > 1) {
+          setHlsAudioTracks(hls.audioTracks.map((at, idx) => ({
+            idx,
+            label: at.name || at.lang || `Piste ${idx + 1}`
+          })))
+        }
       })
       hls.on(Hls.Events.LEVEL_SWITCHED, (_ev, data) => {
         const lvl = hls.levels[data.level]
@@ -722,13 +742,62 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
 
   const showSkipIntro = !trailer && introEnd > 5 && total > introEnd + 15 && t >= 5 && t < introEnd
   const qualityOptions = hlsLevels.length ? hlsLevels : ['Auto', '1080p', '720p', '480p']
-  const audioOptions = ['Original', ...it.langs, ...(it.audioDesc ? ['Audiodescription (FR)'] : [])]
+  const audioOptions = hlsAudioTracks.length > 1
+    ? hlsAudioTracks.map(a => a.label)
+    : ['Original', ...it.langs, ...(it.audioDesc ? ['Audiodescription (FR)'] : [])]
   const subFontSize = st.subSize === 'grand' ? '1.35rem' : st.subSize === 'petit' ? '0.9rem' : '1.08rem'
   const bufPct = total > 0 ? Math.min(100, Math.round((bufferedEnd / total) * 100)) : 0
 
+  const handleStageZoneTouch = (side: 'left' | 'right') => {
+    if (screenLocked || isAdActive) {
+      wake()
+      return
+    }
+    const now = Date.now()
+    if (lastTapRef.current.side === side && now - lastTapRef.current.at < 320) {
+      lastTapRef.current.at = 0
+      seek(side === 'left' ? t - 10 : t + 10)
+      setTapFeedback(side)
+      window.setTimeout(() => setTapFeedback(cur => (cur === side ? null : cur)), 550)
+    } else {
+      lastTapRef.current = { side, at: now }
+      wake()
+    }
+  }
+
   return (
     <div className="player">
-      <div className="stage" ref={stage} onMouseMove={wake} onClick={e => { if (e.target === e.currentTarget) setPlay(p => !p); wake() }}>
+      <div
+        className="stage"
+        ref={stage}
+        onMouseMove={wake}
+        onClick={e => {
+          if (screenLocked) { wake(); return }
+          if (e.target === e.currentTarget) setPlay(p => !p)
+          wake()
+        }}
+      >
+        {!isAdActive && !streamErr && !screenLocked && (
+          <>
+            <div
+              className="tap-zone left"
+              onDoubleClick={e => { e.stopPropagation(); seek(t - 10); setTapFeedback('left'); setTimeout(() => setTapFeedback(null), 550) }}
+              onTouchEnd={() => handleStageZoneTouch('left')}
+              aria-hidden="true"
+            />
+            <div
+              className="tap-zone right"
+              onDoubleClick={e => { e.stopPropagation(); seek(t + 10); setTapFeedback('right'); setTimeout(() => setTapFeedback(null), 550) }}
+              onTouchEnd={() => handleStageZoneTouch('right')}
+              aria-hidden="true"
+            />
+          </>
+        )}
+        {tapFeedback && (
+          <div className={'tap-ripple ' + tapFeedback} aria-hidden="true">
+            {tapFeedback === 'left' ? '« −10 s' : '+10 s »'}
+          </div>
+        )}
         {(!src || !videoReady) && <Poster item={it} wide />}
 
         {!src && !streamErr && !isAdActive && (
@@ -904,6 +973,22 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
             <span>Soutenez le cinéma africain et regardez sans publicité en Full HD & 4K.</span>
             <a className="btn p" href="#/abonnement">Passer à Kora Premium</a>
           </div>
+        ) : screenLocked ? (
+          <div className={'ctl locked-only' + (ui ? '' : ' off')}>
+            <button
+              type="button"
+              className="player-lock-pill"
+              onClick={e => {
+                e.stopPropagation()
+                setScreenLocked(false)
+                wake()
+                toast('Écran déverrouillé.', 'info')
+              }}
+            >
+              <Icon n="unlock" s={17} />
+              <span>Écran verrouillé · Appuyer pour déverrouiller</span>
+            </button>
+          </div>
         ) : (
           <div className={'ctl' + (ui || !play ? '' : ' off')}>
             <div className="top">
@@ -915,6 +1000,20 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
               {isOfflineStream && <span className="pill-ok" style={{ fontSize: '0.72rem' }}>Hors ligne · 0 Mo</span>}
               {st.dataSaver && !isOfflineStream && <span className="pill-spec" style={{ fontSize: '0.72rem' }}>Éco données</span>}
               {activeBitrate && <span className="pill-spec" style={{ fontSize: '0.72rem' }}>{activeBitrate}</span>}
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={e => {
+                  e.stopPropagation()
+                  setMenu(false)
+                  setScreenLocked(true)
+                  toast('Écran verrouillé contre les touches accidentelles.', 'info')
+                }}
+                aria-label="Verrouiller l’écran"
+                title="Verrouiller l’écran"
+              >
+                <Icon n="lock" />
+              </button>
               <button
                 type="button"
                 className="icon-btn"
@@ -985,7 +1084,24 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
                 )}
 
                 <label>Audio
-                  <select value={aud} onChange={e => setAud(e.target.value)}>
+                  <select
+                    value={aud}
+                    onChange={e => {
+                      const val = e.target.value
+                      setAud(val)
+                      if (hlsRef.current && hlsAudioTracks.length > 1) {
+                        const found = hlsAudioTracks.find(a => a.label === val)
+                        if (found) hlsRef.current.audioTrack = found.idx
+                      }
+                      const vEl = vref.current as any
+                      if (vEl?.audioTracks && vEl.audioTracks.length > 1) {
+                        for (let i = 0; i < vEl.audioTracks.length; i++) {
+                          const tr = vEl.audioTracks[i]
+                          tr.enabled = (tr.label === val || tr.language === val)
+                        }
+                      }
+                    }}
+                  >
                     {audioOptions.map(x => <option key={x}>{x}</option>)}
                   </select>
                 </label>
@@ -1098,13 +1214,15 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
             {role === 'admin' && (
               <a className="btn" href={`#/admin?t=titles&id=${id}`}><Icon n="captions" s={18} />Gérer les sous-titres</a>
             )}
-            <button
-              type="button"
-              className="btn"
-              onClick={() => toast(isPremium ? 'Téléchargement hors ligne bientôt disponible sur l’application mobile Kora.' : 'Le téléchargement hors ligne est inclus avec Kora Premium.', 'info')}
-            >
-              <Icon n="down" s={18} />Télécharger
-            </button>
+            {!trailer && (
+              <DownloadButton
+                item={it}
+                seasonNum={epNum ? seasonNum : undefined}
+                episodeNum={epNum || undefined}
+                episodeId={currentEp?.id}
+                episodeTitle={currentEp?.title}
+              />
+            )}
           </div>
         </div>
 

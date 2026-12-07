@@ -8,7 +8,7 @@ import {
   verifyPaymentTransaction
 } from './billing'
 import { Item, useApp } from './store'
-import { Icon, Modal, Poster, Select } from './ui'
+import { BrandLogo, Card, Icon, Modal, Poster, ProfileAvatar, Select } from './ui'
 
 export function buildShareLink(itemId: number): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://kora-five-xi.vercel.app'
@@ -844,5 +844,281 @@ export function PremiereEventBox({ item }: { item: Item }) {
         </form>
       </div>
     </section>
+  )
+}
+
+/* ============================================================================
+   AXE 2 : PAGE PUBLIQUE DE CHAÎNE CRÉATEUR / RÉALISATEUR + BOUTON SUIVRE
+   ============================================================================ */
+type PublicChannelInfo = {
+  account_id: string
+  channel_name: string
+  bio?: string
+  country?: string
+  verified?: boolean
+}
+
+export function CreatorChannelPage({ id }: { id: string }) {
+  const { st, items, toggleFollowCreator, toast } = useApp()
+  const [loading, setLoading] = useState(true)
+  const [channel, setChannel] = useState<PublicChannelInfo | null>(null)
+  const [followerCount, setFollowerCount] = useState(0)
+  const [serverTitleIds, setServerTitleIds] = useState<number[]>([])
+
+  const isFollowing = Boolean(id && st.followedCreators.includes(id))
+
+  useEffect(() => {
+    if (!id) {
+      setLoading(false)
+      return
+    }
+    let active = true
+    setLoading(true)
+    apiGet<{ channel?: PublicChannelInfo; followerCount?: number; titleIds?: number[] }>(
+      `/api/catalog?action=channel&id=${encodeURIComponent(id)}`
+    ).then(res => {
+      if (!active) return
+      if (res.ok && res.data?.channel) {
+        setChannel(res.data.channel)
+        setFollowerCount(Number(res.data.followerCount || 0))
+        setServerTitleIds(Array.isArray(res.data.titleIds) ? res.data.titleIds.map(Number) : [])
+      } else {
+        const fallbackItem = items.find(i => i.creatorId === id)
+        if (fallbackItem) {
+          setChannel({
+            account_id: id,
+            channel_name: fallbackItem.creatorName || fallbackItem.director || 'Chaîne Kora',
+            country: fallbackItem.country,
+            verified: fallbackItem.creatorVerified
+          })
+        } else {
+          setChannel(null)
+        }
+      }
+      setLoading(false)
+    })
+    return () => { active = false }
+  }, [id, items.length])
+
+  const channelItems = items.filter(i => i.creatorId === id || serverTitleIds.includes(i.id))
+  const seriesList = channelItems.filter(i => i.type === 'serie')
+  const filmsList = channelItems.filter(i => i.type !== 'serie')
+
+  const onToggleFollow = async () => {
+    const wasFollowing = isFollowing
+    await toggleFollowCreator(id, channel?.channel_name)
+    setFollowerCount(c => Math.max(0, c + (wasFollowing ? -1 : 1)))
+  }
+
+  const shareChannel = () => {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://kora-five-xi.vercel.app'
+    const link = `${origin}/#/chaine/${encodeURIComponent(id)}`
+    openWhatsAppShare(`🎬 Découvre la chaîne officielle « ${channel?.channel_name || 'Kora Studio'} » sur Kora :\n${link}`)
+  }
+
+  if (loading) {
+    return (
+      <div className="page">
+        <p className="mu">Chargement de la chaîne…</p>
+      </div>
+    )
+  }
+
+  if (!channel) {
+    return (
+      <div className="page">
+        <a className="btn back-pill" href="#/"><Icon n="back" s={18} /> Retour</a>
+        <div className="empty-box" style={{ marginTop: 24 }}>
+          <h2>Chaîne introuvable</h2>
+          <p className="mu">Cette chaîne créateur n’existe pas ou n’a pas encore publié d’œuvres.</p>
+        </div>
+      </div>
+    )
+  }
+
+  const initials = (channel.channel_name || 'K').trim().slice(0, 2).toUpperCase()
+
+  return (
+    <div className="page">
+      <a className="btn back-pill" href="#/" style={{ marginBottom: 18 }}>
+        <Icon n="back" s={18} /> Accueil
+      </a>
+
+      <section className="channel-hero">
+        <div className="channel-avatar" aria-hidden="true">{initials}</div>
+        <div className="channel-hero-body">
+          <div className="channel-title-row">
+            <h1>{channel.channel_name}</h1>
+            {channel.verified && <span className="pill-accent">✓ Chaîne vérifiée</span>}
+          </div>
+          <p className="channel-meta">
+            {channel.country || 'Afrique'} · {channelItems.length} œuvre{channelItems.length > 1 ? 's' : ''} au catalogue ·{' '}
+            <strong>{followerCount.toLocaleString('fr-FR')}</strong> abonné{followerCount > 1 ? 's' : ''}
+          </p>
+          {channel.bio && <p className="channel-bio">{channel.bio}</p>}
+
+          <div className="btns flush" style={{ marginTop: 14 }}>
+            <button
+              type="button"
+              className={'btn ' + (isFollowing ? 'active-btn' : 'p')}
+              onClick={onToggleFollow}
+            >
+              <Icon n={isFollowing ? 'check' : 'bell'} s={18} />
+              {isFollowing ? 'Abonné · Alertes actives' : 'Suivre cette chaîne'}
+            </button>
+            <button type="button" className="btn wa-btn" onClick={shareChannel}>
+              <Icon n="whatsapp" s={17} />
+              Partager sur WhatsApp
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                const origin = typeof window !== 'undefined' ? window.location.origin : 'https://kora-five-xi.vercel.app'
+                navigator.clipboard?.writeText(`${origin}/#/chaine/${encodeURIComponent(id)}`).then(
+                  () => toast('Lien de la chaîne copié !', 'ok'),
+                  () => {}
+                )
+              }}
+            >
+              <Icon n="share" s={17} />
+              Copier le lien
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {seriesList.length > 0 && (
+        <section style={{ marginTop: 28 }}>
+          <h2>Séries produites ({seriesList.length})</h2>
+          <div className="grid" style={{ marginTop: 14 }}>
+            {seriesList.map(it => <Card key={it.id} item={it} />)}
+          </div>
+        </section>
+      )}
+
+      {filmsList.length > 0 && (
+        <section style={{ marginTop: 28 }}>
+          <h2>Films, documentaires & courts-métrages ({filmsList.length})</h2>
+          <div className="grid" style={{ marginTop: 14 }}>
+            {filmsList.map(it => <Card key={it.id} item={it} />)}
+          </div>
+        </section>
+      )}
+
+      {channelItems.length === 0 && (
+        <div className="empty-box" style={{ marginTop: 28 }}>
+          <p className="mu">Aucune œuvre publique disponible pour le moment. Suivez la chaîne pour être averti dès la première sortie !</p>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/* ============================================================================
+   AXE 5 : ÉCRAN « QUI REGARDE KORA ? » AU LANCEMENT DU FOYER
+   ============================================================================ */
+export function WhoIsWatchingModal() {
+  const { st, session, whoIsWatchingOpen, confirmWhoIsWatching, verifyProfilePin } = useApp()
+  const [pinTargetId, setPinTargetId] = useState<string | null>(null)
+  const [pinValue, setPinValue] = useState('')
+  const [pinErr, setPinErr] = useState('')
+  const [verifying, setVerifying] = useState(false)
+
+  if (!session || !whoIsWatchingOpen) return null
+
+  const pinProfile = st.profiles.find(p => p.id === pinTargetId)
+
+  const handleChoose = (p: typeof st.profiles[number]) => {
+    if (p.hasPin) {
+      setPinTargetId(p.id)
+      setPinValue('')
+      setPinErr('')
+      return
+    }
+    confirmWhoIsWatching(p.id)
+  }
+
+  const submitPin = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!pinTargetId || pinValue.trim().length < 4) return
+    setVerifying(true)
+    setPinErr('')
+    const ok = await verifyProfilePin(pinTargetId, pinValue.trim())
+    setVerifying(false)
+    if (!ok) {
+      setPinErr('Code PIN incorrect.')
+      return
+    }
+    const chosen = pinTargetId
+    setPinTargetId(null)
+    setPinValue('')
+    confirmWhoIsWatching(chosen)
+  }
+
+  return (
+    <div className="who-gate" role="dialog" aria-modal="true" aria-label="Qui regarde Kora ?">
+      <div className="who-gate-inner">
+        <BrandLogo height={40} forceDark />
+        <h1>Qui regarde Kora ?</h1>
+        <p className="mu">Choisissez votre profil pour retrouver votre reprise exacte et vos recommandations.</p>
+
+        {pinProfile ? (
+          <form className="who-pin-box" onSubmit={submitPin}>
+            <ProfileAvatar profile={pinProfile} size={76} />
+            <strong>{pinProfile.name}</strong>
+            <p className="mu">Saisissez le code PIN à 4 chiffres de ce profil</p>
+            <input
+              className="field pin-field"
+              type="password"
+              inputMode="numeric"
+              maxLength={4}
+              autoFocus
+              placeholder="••••"
+              value={pinValue}
+              onChange={e => setPinValue(e.target.value.replace(/\D/g, '').slice(0, 4))}
+            />
+            {pinErr && <p className="err-msg">{pinErr}</p>}
+            <div className="btns" style={{ justifyContent: 'center' }}>
+              <button type="button" className="btn" onClick={() => setPinTargetId(null)}>Retour</button>
+              <button type="submit" className="btn p" disabled={verifying || pinValue.length < 4}>
+                {verifying ? 'Vérification…' : 'Déverrouiller'}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <>
+            <div className="who-avatars-row">
+              {st.profiles.map(p => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="who-avatar-card"
+                  onClick={() => handleChoose(p)}
+                >
+                  <div className="who-avatar-ring">
+                    <ProfileAvatar profile={p} size={86} />
+                    {p.kid && <span className="foyer-kid-tag">Enfant</span>}
+                    {p.hasPin && <span className="foyer-pin-tag" title="Protégé par code PIN"><Icon n="lock" s={12} /></span>}
+                  </div>
+                  <span className="who-avatar-name">{p.name}</span>
+                </button>
+              ))}
+            </div>
+
+            <div style={{ marginTop: 28 }}>
+              <a
+                className="btn"
+                href="#/profil"
+                onClick={() => confirmWhoIsWatching(st.cur)}
+              >
+                <Icon n="gear" s={17} />
+                Gérer les profils du foyer
+              </a>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
   )
 }

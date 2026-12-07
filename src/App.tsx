@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react'
 import { Provider, useApp } from './store'
 import { BrandLogo, Icon, MaintenancePage, ProfileAvatar, ToastHost } from './ui'
 import { Detail, Home, MyList, NotFound, Profile, Search, Settings, Subscription, WatchHistory } from './pages'
-import { InstallGuideModal, ShortsFeed } from './extras'
+import { CreatorChannelPage, InstallGuideModal, ShortsFeed, WhoIsWatchingModal } from './extras'
 import { Privacy, Terms } from './legal'
 import { Auth, AuthRequiredGate, EmailConfirmPage, ResetPasswordPage } from './auth'
 
@@ -255,6 +255,7 @@ function Routes() {
         />
       )
     case 'titre': return <Detail id={+b} />
+    case 'chaine': return <CreatorChannelPage id={decodeURIComponent(b || '')} />
     case 'connexion': return q.has('recovery') ? <ResetPasswordPage q={new URLSearchParams('step=new')} /> : <Auth q={q} />
     case 'confirmation': return <EmailConfirmPage q={q} />
     case 'reinitialisation':
@@ -343,6 +344,7 @@ export default function App() {
         <Routes />
       </main>
       <Consent />
+      <WhoIsWatchingModal />
       <ToastHost />
     </Provider>
   )

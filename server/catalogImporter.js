@@ -9,7 +9,7 @@ const YT_HEADERS = {
   Cookie: 'CONSENT=YES+cb.20240101-00-p0.fr+FX+999'
 }
 
-const TRUSTED_IMAGE_HOST_RE = /^(i\.ytimg\.com|img\.youtube\.com|([a-z0-9-]+\.)?archive\.org)$/i
+const TRUSTED_IMAGE_HOST_RE = /^(i\.ytimg\.com|img\.youtube\.com|([a-z0-9-]+\.)?archive\.org|is\d+-ssl\.mzstatic\.com|static\.tvmaze\.com|upload\.wikimedia\.org)$/i
 const SAFE_YOUTUBE_HOSTS = new Set([
   'youtube.com',
   'www.youtube.com',
@@ -831,5 +831,416 @@ export async function mirrorExternalImageToSupabase(db, imageUrl, folder = 'impo
     return pub || raw
   } catch {
     return raw
+  }
+}
+
+/* ============================================================================
+   DÉCODEUR BENCODE (.TORRENT) & EXTRACTION DE MÉTADONNÉES EN LIGNE
+   ============================================================================ */
+function decodeBencodeNode(buf, pos = 0) {
+  const byte = buf[pos]
+  if (byte === 0x69) { // 'i' -> integer
+    const end = buf.indexOf(0x65, pos + 1)
+    if (end < 0) throw new Error('Entier Bencode invalide.')
+    const num = Number(buf.subarray(pos + 1, end).toString('ascii'))
+    return { value: num, next: end + 1 }
+  }
+  if (byte === 0x6c) { // 'l' -> list
+    const list = []
+    let cur = pos + 1
+    while (cur < buf.length && buf[cur] !== 0x65) {
+      const item = decodeBencodeNode(buf, cur)
+      list.push(item.value)
+      cur = item.next
+    }
+    return { value: list, next: cur + 1 }
+  }
+  if (byte === 0x64) { // 'd' -> dict
+    const dict = {}
+    let cur = pos + 1
+    let infoRange = null
+    while (cur < buf.length && buf[cur] !== 0x65) {
+      const kNode = decodeBencodeNode(buf, cur)
+      const key = Buffer.isBuffer(kNode.value) ? kNode.value.toString('utf8') : String(kNode.value)
+      const valStart = kNode.next
+      const vNode = decodeBencodeNode(buf, valStart)
+      dict[key] = vNode.value
+      if (key === 'info') {
+        infoRange = [valStart, vNode.next]
+      }
+      cur = vNode.next
+    }
+    if (infoRange) dict.__infoRange = infoRange
+    return { value: dict, next: cur + 1 }
+  }
+  if (byte >= 0x30 && byte <= 0x39) { // '<len>:<bytes>'
+    const colon = buf.indexOf(0x3a, pos)
+    if (colon < 0) throw new Error('Chaîne Bencode invalide.')
+    const len = Number(buf.subarray(pos, colon).toString('ascii'))
+    if (!Number.isFinite(len) || len < 0 || colon + 1 + len > buf.length) {
+      throw new Error('Longueur Bencode hors limites.')
+    }
+    const slice = buf.subarray(colon + 1, colon + 1 + len)
+    return { value: slice, next: colon + 1 + len }
+  }
+  throw new Error('Fichier .torrent non valide.')
+}
+
+const b2s = v => (Buffer.isBuffer(v) ? v.toString('utf8') : typeof v === 'string' ? v : '')
+
+export function cleanReleaseName(rawName) {
+  const base = String(rawName || '')
+    .replace(/\.(mp4|mkv|webm|mov|avi|m4v|torrent)$/i, '')
+    .replace(/[._]+/g, ' ')
+    .trim()
+
+  const yearMatch = base.match(/\b(19\d{2}|20\d{2})\b/)
+  const year = yearMatch ? Number(yearMatch[1]) : null
+  const isSeriesHint = /\b(S\d{1,2}(?:E\d{1,3})?|Saison\s*\d+|Season\s*\d+|Complete|Integrale|Intégrale)\b/i.test(base)
+
+  let cleaned = base
+    .replace(/\[[^\]]*\]|\([^)]*(?:1080|720|2160|480|x264|x265|hevc|bluray|web|dvd|rip|multi|vostfr|french|truefrench)[^)]*\)/gi, ' ')
+    .replace(/\b(S\d{1,2}(?:E\d{1,3})?(?:-E?\d{1,3})?|Saison\s*\d+|Season\s*\d+)\b.*$/i, ' ')
+    .replace(/\b(19\d{2}|20\d{2})\b.*$/, ' ')
+    .replace(/\b(2160p|1080p|720p|480p|4K|UHD|HDR|BluRay|BRRip|BDRip|WEBRip|WEB-DL|WEBDL|HDTV|DVDRip|x264|x265|H264|H265|HEVC|AAC|AC3|DTS|MULTI|FRENCH|TRUEFRENCH|VOSTFR|SUBFRENCH|COMPLETE|INTEGRALE|PROPER|REPACK)\b.*$/i, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (!cleaned) {
+    cleaned = base.split(/\s+/).slice(0, 5).join(' ').trim() || 'Œuvre importée'
+  }
+  return {
+    cleanTitle: cleaned.slice(0, 140),
+    year: year || new Date().getFullYear(),
+    isSeriesHint
+  }
+}
+
+const VIDEO_FILE_RX = /\.(mp4|webm|mov|m4v|mkv)$/i
+
+export function parseTorrentBuffer(rawBuffer) {
+  const buf = Buffer.isBuffer(rawBuffer) ? rawBuffer : Buffer.from(rawBuffer)
+  if (buf.length < 20 || buf.length > 8 * 1024 * 1024) {
+    throw new Error('La taille du fichier .torrent est invalide (max 8 Mo).')
+  }
+
+  const root = decodeBencodeNode(buf, 0).value
+  const info = root?.info
+  if (!info || typeof info !== 'object') {
+    throw new Error('Ce fichier .torrent ne contient pas de section info valide.')
+  }
+
+  const infoHash = Array.isArray(root.__infoRange)
+    ? crypto.createHash('sha1').update(buf.subarray(root.__infoRange[0], root.__infoRange[1])).digest('hex')
+    : ''
+
+  const rawName = b2s(info['name.utf-8'] || info.name) || 'Torrent'
+  const comment = b2s(root['comment.utf-8'] || root.comment)
+
+  // Extraction des WebSeeds HTTPS (BEP-19 url-list / httpseeds — ex. Archive.org & Creative Commons)
+  const rawSeeds = []
+  const urlList = root['url-list']
+  if (Array.isArray(urlList)) urlList.forEach(u => rawSeeds.push(b2s(u)))
+  else if (urlList) rawSeeds.push(b2s(urlList))
+  if (Array.isArray(root.httpseeds)) root.httpseeds.forEach(u => rawSeeds.push(b2s(u)))
+  const httpsSeeds = rawSeeds
+    .map(s => s.trim())
+    .filter(s => /^https:\/\//i.test(s))
+
+  // Extraction de la liste des fichiers vidéo
+  const allFiles = []
+  if (Array.isArray(info.files)) {
+    for (const f of info.files) {
+      const parts = Array.isArray(f['path.utf-8'] || f.path)
+        ? (f['path.utf-8'] || f.path).map(b2s).filter(Boolean)
+        : []
+      const relPath = parts.join('/')
+      const fileName = parts[parts.length - 1] || ''
+      allFiles.push({
+        relPath,
+        fileName,
+        sizeBytes: Math.max(0, Number(f.length) || 0)
+      })
+    }
+  } else {
+    allFiles.push({
+      relPath: rawName,
+      fileName: rawName,
+      sizeBytes: Math.max(0, Number(info.length) || 0)
+    })
+  }
+
+  const videoFiles = allFiles
+    .filter(f => VIDEO_FILE_RX.test(f.fileName) && !/\b(sample|trailer|extrait)\b/i.test(f.fileName))
+    .sort((a, b) => a.relPath.localeCompare(b.relPath, undefined, { numeric: true, sensitivity: 'base' }))
+
+  const targetFiles = videoFiles.length ? videoFiles : allFiles.filter(f => VIDEO_FILE_RX.test(f.fileName))
+  const parsedRelease = cleanReleaseName(rawName)
+  const isSeries = parsedRelease.isSeriesHint || targetFiles.length > 1
+
+  const resolveWebSeedForFile = (relPath, singleFileMode) => {
+    for (const seed of httpsSeeds) {
+      if (/\.(mp4|webm|mov)(\?|$)/i.test(seed)) return seed
+      if (singleFileMode) {
+        return seed.endsWith('/')
+          ? `${seed}${encodeURIComponent(rawName)}`
+          : seed
+      }
+      const base = seed.replace(/\/+$/, '')
+      const encodedRel = relPath.split('/').map(encodeURIComponent).join('/')
+      return `${base}/${encodeURIComponent(rawName)}/${encodedRel}`
+    }
+    return ''
+  }
+
+  const episodes = isSeries
+    ? targetFiles.slice(0, 80).map(( vf, idx) => {
+        const meta = cleanEpisodeMeta(vf.fileName.replace(/\.[a-z0-9]+$/i, '').replace(/[._]+/g, ' '), parsedRelease.cleanTitle, idx + 1)
+        const seedUrl = resolveWebSeedForFile(vf.relPath, false)
+        return {
+          season: meta.season,
+          number: meta.number,
+          title: `Épisode ${meta.number}`,
+          fileName: vf.fileName,
+          sizeBytes: vf.sizeBytes,
+          duration_min: 42,
+          webSeedUrl: /\.mp4(\?|$)/i.test(seedUrl) ? seedUrl : ''
+        }
+      })
+    : []
+
+  const mainWebSeed = !isSeries && targetFiles[0]
+    ? resolveWebSeedForFile(targetFiles[0].relPath, !Array.isArray(info.files))
+    : ''
+
+  const totalBytes = targetFiles.reduce((sum, f) => sum + (f.sizeBytes || 0), 0)
+
+  return {
+    infoHash,
+    rawName,
+    cleanTitle: parsedRelease.cleanTitle,
+    year: parsedRelease.year,
+    inferredType: isSeries ? 'series' : 'film',
+    totalBytes,
+    videoFilesCount: targetFiles.length,
+    videoFiles: targetFiles.slice(0, 80),
+    mainWebSeedUrl: /\.mp4(\?|$)/i.test(mainWebSeed) ? mainWebSeed : '',
+    hasPlayableWebSeeds: Boolean(
+      (/\.mp4(\?|$)/i.test(mainWebSeed)) || episodes.some(e => Boolean(e.webSeedUrl))
+    ),
+    comment: comment.slice(0, 300),
+    episodes
+  }
+}
+
+const GENRE_MAP_FR = {
+  drama: 'Drame',
+  drame: 'Drame',
+  comedy: 'Comédie',
+  'comédie': 'Comédie',
+  romance: 'Romance',
+  action: 'Action',
+  adventure: 'Action',
+  thriller: 'Action',
+  documentary: 'Documentaire',
+  documentaire: 'Documentaire',
+  animation: 'Animation',
+  kids: 'Jeunesse',
+  family: 'Jeunesse',
+  history: 'Histoire',
+  music: 'Musique'
+}
+
+function normalizeGenresFr(rawGenres) {
+  const out = new Set()
+  for (const g of rawGenres || []) {
+    const k = String(g || '').trim().toLowerCase()
+    if (GENRE_MAP_FR[k]) out.add(GENRE_MAP_FR[k])
+    else if (/drame|drama/i.test(k)) out.add('Drame')
+    else if (/com[ée]d/i.test(k)) out.add('Comédie')
+    else if (/doc/i.test(k)) out.add('Documentaire')
+    else if (/action|policier|crime/i.test(k)) out.add('Action')
+    else if (/anim/i.test(k)) out.add('Animation')
+    else if (/hist/i.test(k)) out.add('Histoire')
+    else if (/roman/i.test(k)) out.add('Romance')
+  }
+  if (!out.size) out.add('Drame')
+  return Array.from(out).slice(0, 4)
+}
+
+export async function searchOnlineMetadata(rawQuery, typeHint = 'auto') {
+  const q = String(rawQuery || '').trim().slice(0, 120)
+  if (!q) throw new Error('Saisissez un titre pour rechercher l’affiche et le synopsis.')
+
+  const candidates = []
+  const posterSet = new Map()
+
+  const addPoster = (url, label, source) => {
+    if (!url || !/^https:\/\//i.test(url)) return
+    try {
+      const u = new URL(url)
+      if (!TRUSTED_IMAGE_HOST_RE.test(u.hostname)) return
+      if (!posterSet.has(url)) posterSet.set(url, { url, label, source })
+    } catch { /* ignoré */ }
+  }
+
+  // 1. Apple / iTunes Movies & TV Search FR (affiches officielles 1000x1500 + synopsis français)
+  const appleTask = (async () => {
+    const entity = typeHint === 'series' ? 'tvSeason' : typeHint === 'film' ? 'movie' : 'movie,tvSeason'
+    const url = `https://itunes.apple.com/search?term=${encodeURIComponent(q)}&country=FR&lang=fr_fr&entity=${entity}&limit=6`
+    const r = await fetchWithTimeout(url, {}, 6000)
+    if (!r.ok) return
+    const j = await r.json()
+    for (const item of j.results || []) {
+      const isTv = item.wrapperType === 'collection' || item.kind === 'tv-episode'
+      const rawArt = String(item.artworkUrl100 || '')
+      const hiResPoster = rawArt ? rawArt.replace(/\/\d+x\d+bb\./, '/1000x1500bb.') : ''
+      const hiResWide = rawArt ? rawArt.replace(/\/\d+x\d+bb\./, '/1200x675bb.') : ''
+      const title = cleanText(item.trackName || item.collectionName || q)
+      const syn = cleanText(item.longDescription || item.shortDescription || item.collectionName || '')
+      const year = item.releaseDate ? parseYear(item.releaseDate) : new Date().getFullYear()
+      const durMin = item.trackTimeMillis ? Math.max(1, Math.round(item.trackTimeMillis / 60000)) : (isTv ? 45 : 95)
+      if (hiResPoster) addPoster(hiResPoster, `${title} (${year})`, 'Catalogue Cinéma')
+      candidates.push({
+        source: 'apple_fr',
+        title,
+        type: isTv ? 'series' : 'film',
+        year,
+        duration_min: durMin,
+        director: cleanText(item.artistName || ''),
+        cast: '',
+        genres: normalizeGenresFr([item.primaryGenreName]),
+        synopsis_long: syn,
+        synopsis_short: makeShortSynopsis(syn, title),
+        poster_url: hiResPoster,
+        backdrop_url: hiResWide || hiResPoster,
+        episodes: []
+      })
+    }
+  })()
+
+  // 2. TVMaze Search (séries, affiches verticales haute résolution & liste des épisodes)
+  const tvmazeTask = (async () => {
+    const url = `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(q)}`
+    const r = await fetchWithTimeout(url, {}, 6000)
+    if (!r.ok) return
+    const arr = await r.json()
+    for (const entry of (arr || []).slice(0, 4)) {
+      const show = entry?.show
+      if (!show) continue
+      const poster = String(show.image?.original || show.image?.medium || '').replace(/^http:/i, 'https:')
+      const syn = stripHtml(show.summary || '')
+      const year = show.premiered ? parseYear(show.premiered) : new Date().getFullYear()
+      if (poster) addPoster(poster, `${show.name} (${year})`, 'Séries TV')
+
+      let epMeta = []
+      if (candidates.length === 0 || typeHint === 'series') {
+        try {
+          const epRes = await fetchWithTimeout(`https://api.tvmaze.com/shows/${show.id}/episodes`, {}, 4500)
+          if (epRes.ok) {
+            const epJson = await epRes.json()
+            epMeta = (epJson || []).slice(0, 60).map(e => ({
+              season: Number(e.season) || 1,
+              number: Number(e.number) || 1,
+              title: cleanText(e.name || `Épisode ${e.number || 1}`),
+              synopsis: stripHtml(e.summary || '').slice(0, 800),
+              duration_min: Number(e.runtime) || Number(show.runtime) || 42
+            }))
+          }
+        } catch { /* ignoré */ }
+      }
+
+      candidates.push({
+        source: 'tvmaze',
+        title: cleanText(show.name || q),
+        type: 'series',
+        year,
+        duration_min: Number(show.runtime || show.averageRuntime) || 45,
+        director: cleanText(show.network?.name || show.webChannel?.name || ''),
+        cast: '',
+        genres: normalizeGenresFr(show.genres || []),
+        synopsis_long: syn,
+        synopsis_short: makeShortSynopsis(syn, show.name),
+        poster_url: poster,
+        backdrop_url: poster,
+        episodes: epMeta
+      })
+    }
+  })()
+
+  // 3. Wikipédia FR (très riche sur le cinéma malien, africain et francophone)
+  const wikiTask = (async () => {
+    const searchQuery = `${q} film OR série`
+    const url = `https://fr.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(searchQuery)}&gsrlimit=4&prop=extracts|pageimages&exintro=1&explaintext=1&piprop=original&format=json`
+    const r = await fetchWithTimeout(url, { headers: { 'User-Agent': 'KoraCinema/1.0 (https://kora-five-xi.vercel.app)' } }, 6000)
+    if (!r.ok) return
+    const j = await r.json()
+    const pages = Object.values(j?.query?.pages || {})
+    for (const p of pages) {
+      const extract = cleanText(p.extract || '')
+      if (!extract || extract.length < 40) continue
+      const cleanT = String(p.title || q).replace(/\s*\((?:film|série|téléfilm)[^)]*\)/i, '').trim()
+      const img = String(p.original?.source || '').replace(/^http:/i, 'https:')
+      const year = parseYear(extract)
+      if (img && /\.(jpe?g|png|webp)$/i.test(img)) {
+        addPoster(img, `${cleanT} (Encyclopédie)`, 'Encyclopédie Cinéma')
+      }
+      candidates.push({
+        source: 'wiki_fr',
+        title: cleanT,
+        type: /s[ée]rie\s+t[ée]l[ée]vis[ée]e|feuilleton/i.test(extract) ? 'series' : 'film',
+        year,
+        duration_min: 90,
+        director: ((extract.match(/r[ée]alis[ée]\s+par\s+([A-ZÀ-Ÿ][a-zà-ÿ'-]+(?:\s+[A-ZÀ-Ÿ][a-zà-ÿ'-]+){0,3})/) || [])[1]) || '',
+        cast: '',
+        genres: normalizeGenresFr(
+          /documentaire/i.test(extract) ? ['Documentaire'] : /com[ée]die/i.test(extract) ? ['Comédie'] : ['Drame']
+        ),
+        synopsis_long: extract.slice(0, 2800),
+        synopsis_short: makeShortSynopsis(extract, cleanT),
+        poster_url: img && /\.(jpe?g|png|webp)$/i.test(img) ? img : '',
+        backdrop_url: '',
+        episodes: []
+      })
+    }
+  })()
+
+  await Promise.allSettled([appleTask, tvmazeTask, wikiTask])
+
+  // Tri intelligent : privilégier les résultats ayant à la fois une affiche haute résolution et un synopsis
+  candidates.sort((a, b) => {
+    const score = x =>
+      (x.poster_url ? 40 : 0) +
+      (x.synopsis_long?.length > 80 ? 30 : 0) +
+      (typeHint !== 'auto' && x.type === typeHint ? 25 : 0) +
+      (x.title.toLowerCase() === q.toLowerCase() ? 20 : 0)
+    return score(b) - score(a)
+  })
+
+  const posters = Array.from(posterSet.values()).slice(0, 12)
+  const best = candidates[0] || {
+    source: 'fallback',
+    title: q,
+    type: typeHint === 'series' ? 'series' : 'film',
+    year: new Date().getFullYear(),
+    duration_min: typeHint === 'series' ? 42 : 90,
+    director: '',
+    cast: '',
+    genres: ['Drame'],
+    synopsis_long: '',
+    synopsis_short: '',
+    poster_url: posters[0]?.url || '',
+    backdrop_url: '',
+    episodes: []
+  }
+
+  if (!best.poster_url && posters[0]?.url) {
+    best.poster_url = posters[0].url
+  }
+
+  return {
+    best,
+    candidates: candidates.slice(0, 8),
+    posters
   }
 }

@@ -333,7 +333,7 @@ export function verifyPinServer(pin, stored) {
 /* ============================================================================
    VALIDATION FICHIERS, CHEMINS, URLs & LECTURE JSON SÉCURISÉE
    ============================================================================ */
-const MAX_JSON_BYTES = 512 * 1024
+const MAX_JSON_BYTES = 2 * 1024 * 1024
 
 export async function readRawBody(req) {
   if (Buffer.isBuffer(req.rawBody)) return req.rawBody.toString('utf8')
@@ -406,8 +406,8 @@ export function safeName(n) {
 
 const ALLOWED_POSTER_EXT = new Set(['jpg', 'jpeg', 'png', 'webp'])
 const ALLOWED_POSTER_MIME = new Set(['image/jpeg', 'image/png', 'image/webp'])
-const ALLOWED_VIDEO_EXT = new Set(['mp4', 'webm', 'mov'])
-const ALLOWED_VIDEO_MIME = new Set(['video/mp4', 'video/webm', 'video/quicktime'])
+const ALLOWED_VIDEO_EXT = new Set(['mp4', 'webm', 'mov', 'm4v', 'mkv'])
+const ALLOWED_VIDEO_MIME = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/x-m4v', 'video/x-matroska', 'application/octet-stream'])
 
 export function validateUploadMeta(bucket, fileName, mimeType, sizeBytes, { useR2 = false } = {}) {
   const clean = safeName(fileName)
@@ -436,7 +436,17 @@ export function validateUploadMeta(bucket, fileName, mimeType, sizeBytes, { useR
   return { ok: false, error: 'Espace de stockage inconnu.' }
 }
 
-const TRUSTED_IMPORT_IMAGE_HOSTS = new Set(['i.ytimg.com', 'img.youtube.com'])
+const TRUSTED_IMPORT_IMAGE_HOSTS = new Set([
+  'i.ytimg.com',
+  'img.youtube.com',
+  'static.tvmaze.com',
+  'upload.wikimedia.org',
+  'is1-ssl.mzstatic.com',
+  'is2-ssl.mzstatic.com',
+  'is3-ssl.mzstatic.com',
+  'is4-ssl.mzstatic.com',
+  'is5-ssl.mzstatic.com'
+])
 
 export function isSafeMediaUrl(raw, { strictSupabaseOnly = false } = {}) {
   const s = String(raw || '').trim()
@@ -484,7 +494,7 @@ export function frAuthError(m) {
 
 const TYPES = { film: 'film', series: 'serie', doc: 'doc', short: 'court' }
 
-export function buildCatalogPayload(rows) {
+export function buildCatalogPayload(rows, collectionsRows = []) {
   const items = (rows || [])
     .filter(t => typeof t.poster_url === 'string' && t.poster_url.trim().length > 0 && isSafeMediaUrl(t.poster_url))
     .map(t => {
@@ -510,6 +520,9 @@ export function buildCatalogPayload(rows) {
         clipUrl: isSafeMediaUrl(t.clip_url) ? (t.clip_url || undefined) : undefined,
         rentalPriceXof: t.rental_price_xof && Number(t.rental_price_xof) > 0 ? Number(t.rental_price_xof) : undefined,
         premiereAt: t.premiere_at || undefined,
+        creatorId: t.creator_id || undefined,
+        creatorName: t.creator_name || undefined,
+        creatorVerified: Boolean(t.creator_verified),
         genres: (t.title_genres || []).map(x => x.genres?.name).filter(Boolean),
         langs: langs.length ? langs : ['Français'],
         subtitles: subtitles.length ? subtitles : ['Français', 'English'],
@@ -534,10 +547,22 @@ export function buildCatalogPayload(rows) {
   const news = flag('isNew')
   const heroes = [...new Set([...excl, ...trending, ...items.map(i => i.id)])].slice(0, 5)
 
+  const validIds = new Set(items.map(i => i.id))
+  const collections = (collectionsRows || [])
+    .map(c => ({
+      id: c.id,
+      title: c.title,
+      subtitle: c.subtitle || '',
+      badge: c.badge || 'Sélection Kora',
+      titleIds: (Array.isArray(c.title_ids) ? c.title_ids.map(Number) : []).filter(id => validIds.has(id))
+    }))
+    .filter(c => c.titleIds.length > 0)
+
   return {
     items,
     hero: heroes[0] || items[0]?.id || 0,
     heroes,
+    collections,
     rows: {
       top10: [...new Set([...trending, ...excl, ...news, ...items.map(i => i.id)])].slice(0, 10),
       trending: trending.length ? trending : ids(i => i.country === 'Mali'),

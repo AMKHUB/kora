@@ -19,8 +19,10 @@ import ligdicashService from '../server/ligdicash.js'
 import {
   fetchYoutubeImportPreview,
   mirrorExternalImageToSupabase,
+  parseTorrentBuffer,
   resolveInternetArchiveStream,
-  searchCreativeCommonsCatalog
+  searchCreativeCommonsCatalog,
+  searchOnlineMetadata
 } from '../server/catalogImporter.js'
 
 const UUID_RE = /^[0-9a-f-]{36}$/i
@@ -169,6 +171,21 @@ export default async function handler(req, res) {
       return sendJson(res, 200, { rows: data || [] })
     }
 
+    if (action === 'finance') {
+      const { data, error } = await db.rpc('admin_finance_overview')
+      if (error) return safeError(res, 400, 'Impossible de charger le tableau financier.', error)
+      return sendJson(res, 200, { finance: data })
+    }
+
+    if (action === 'collections') {
+      const [cols, tis] = await Promise.all([
+        db.from('editorial_collections').select('*').order('position', { ascending: true }).order('id', { ascending: false }),
+        db.from('titles').select('id,title,type,year,country,status').order('title')
+      ])
+      if (cols.error) return safeError(res, 400, 'Impossible de charger les collections.', cols.error)
+      return sendJson(res, 200, { collections: cols.data || [], titles: tis.data || [] })
+    }
+
     return sendJson(res, 400, { error: 'Action inconnue.' })
   }
 
@@ -231,6 +248,95 @@ export default async function handler(req, res) {
     return sendJson(res, 200, { ok: true })
   }
 
+  if (action === 'save-collection') {
+    const title = String(body.title || '').trim().slice(0, 120)
+    if (!title) return sendJson(res, 400, { error: 'Donnez un titre à cette collection.' })
+    const subtitle = String(body.subtitle || '').trim().slice(0, 240) || null
+    const badge = String(body.badge || 'Sélection Kora').trim().slice(0, 60) || 'Sélection Kora'
+    const titleIds = Array.isArray(body.title_ids)
+      ? [...new Set(body.title_ids.map(Number).filter(n => Number.isInteger(n) && n > 0))]
+      : []
+    const position = Math.max(0, Math.min(999, Number(body.position) || 0))
+    const active = body.active !== false
+    const editId = body.id ? Number(body.id) : null
+
+    const payload = {
+      title,
+      subtitle,
+      badge,
+      title_ids: titleIds,
+      position,
+      active,
+      updated_at: new Date().toISOString()
+    }
+    const r = editId
+      ? await db.from('editorial_collections').update(payload).eq('id', editId)
+      : await db.from('editorial_collections').insert(payload)
+    if (r.error) return safeError(res, 400, 'Impossible d’enregistrer la collection.', r.error)
+    await logAudit(db, uid, `save_collection:${title}`, 'editorial_collections', editId || 0)
+    return sendJson(res, 200, { ok: true })
+  }
+
+  if (action === 'delete-collection') {
+    const id = Number(body.id)
+    if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Identifiant invalide.' })
+    const { error } = await db.from('editorial_collections').delete().eq('id', id)
+    if (error) return safeError(res, 400, 'Impossible de supprimer cette collection.', error)
+    return sendJson(res, 200, { ok: true })
+  }
+
+  if (action === 'parse-torrent') {
+    try {
+      const b64 = String(body.torrentBase64 || '').trim()
+      if (!b64) return sendJson(res, 400, { error: 'Fichier .torrent manquant.' })
+      const torrent = parseTorrentBuffer(Buffer.from(b64, 'base64'))
+      const search = await searchOnlineMetadata(torrent.cleanTitle, torrent.inferredType)
+      const mirroredPoster = search.best.poster_url
+        ? await mirrorExternalImageToSupabase(db, search.best.poster_url, 'imports')
+        : ''
+      return sendJson(res, 200, {
+        torrent,
+        metadata: {
+          ...search.best,
+          poster_url: mirroredPoster || search.best.poster_url
+        },
+        posters: search.posters,
+        candidates: search.candidates
+      })
+    } catch (e) {
+      return sendJson(res, 400, { error: e?.message || 'Impossible d’analyser ce fichier .torrent.' })
+    }
+  }
+
+  if (action === 'search-metadata') {
+    try {
+      const query = String(body.query || '').trim()
+      const typeHint = String(body.typeHint || 'auto')
+      const search = await searchOnlineMetadata(query, typeHint)
+      const mirroredPoster = search.best.poster_url
+        ? await mirrorExternalImageToSupabase(db, search.best.poster_url, 'imports')
+        : ''
+      return sendJson(res, 200, {
+        metadata: {
+          ...search.best,
+          poster_url: mirroredPoster || search.best.poster_url
+        },
+        posters: search.posters,
+        candidates: search.candidates
+      })
+    } catch (e) {
+      return sendJson(res, 400, { error: e?.message || 'Recherche de couverture et synopsis indisponible.' })
+    }
+  }
+
+  if (action === 'mirror-poster') {
+    const rawUrl = String(body.url || '').trim()
+    if (!rawUrl) return sendJson(res, 400, { error: 'URL d’affiche manquante.' })
+    const mirrored = await mirrorExternalImageToSupabase(db, rawUrl, 'imports')
+    if (!mirrored) return sendJson(res, 400, { error: 'Impossible d’importer cette image de couverture.' })
+    return sendJson(res, 200, { poster_url: mirrored })
+  }
+
   if (action === 'close-report') {
     const id = Number(body.id)
     if (!Number.isInteger(id) || id <= 0) return sendJson(res, 400, { error: 'Identifiant invalide.' })
@@ -289,6 +395,9 @@ export default async function handler(req, res) {
     }
     const { error } = await db.from('titles').update({ status: next, updated_at: new Date().toISOString() }).eq('id', id)
     if (error) return safeError(res, 400, 'Impossible de changer le statut.', error)
+    if (next === 'published') {
+      await db.rpc('notify_release_followers', { p_title_id: id, p_episode_label: null }).catch(() => {})
+    }
     await logAudit(db, uid, `set_status:${next}`, 'titles', id)
     return sendJson(res, 200, { ok: true })
   }
@@ -607,8 +716,29 @@ export default async function handler(req, res) {
         if (epIns.data?.id) {
           episodesCount++
           createdEpisodes.push({ sourceIndex: i, episodeId: epIns.data.id, season: sn, number: epNumber })
+          if (ep.webSeedUrl && isSafeMediaUrl(ep.webSeedUrl)) {
+            await db.from('video_assets').insert({
+              episode_id: epIns.data.id,
+              hls_url: String(ep.webSeedUrl).trim(),
+              size_bytes: Math.max(0, Number(ep.sizeBytes) || 0),
+              mime: 'video/mp4',
+              status: 'ready'
+            })
+          }
         }
       }
+    } else if (item.mainWebSeedUrl && isSafeMediaUrl(item.mainWebSeedUrl)) {
+      await db.from('video_assets').insert({
+        title_id: tid,
+        hls_url: String(item.mainWebSeedUrl).trim(),
+        size_bytes: 0,
+        mime: 'video/mp4',
+        status: 'ready'
+      })
+    }
+
+    if (finalStatus === 'published') {
+      await db.rpc('notify_release_followers', { p_title_id: tid, p_episode_label: null }).catch(() => {})
     }
 
     await logAudit(db, uid, `import_express:${finalType}:eps=${episodesCount}`, 'titles', tid)

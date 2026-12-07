@@ -43,6 +43,17 @@ export type Item = {
   isTrending?: boolean
   isNew?: boolean
   isExclusive?: boolean
+  creatorId?: string
+  creatorName?: string
+  creatorVerified?: boolean
+}
+
+export type EditorialCollection = {
+  id: number
+  title: string
+  subtitle?: string
+  badge: string
+  titleIds: number[]
 }
 
 export type Catalog = {
@@ -50,6 +61,7 @@ export type Catalog = {
   hero: number
   heroes?: number[]
   rows: Record<string, number[]>
+  collections?: EditorialCollection[]
 }
 
 export type PlanId = 'free' | 'pass_24h' | 'pass_weekend' | 'premium' | 'family'
@@ -78,6 +90,7 @@ export type Profile = {
   list: number[]
   hist: Record<number, number>
   epHist: Record<string, number>
+  lastEp?: Record<number, { s: number; e: number }>
   rate: Record<number, string>
   hasPin?: boolean
 }
@@ -145,6 +158,8 @@ export type State = {
   rentals: ActiveRental[]
   giftCodes: GiftCodeEntry[]
   premiereReminders: number[]
+  followedCreators: string[]
+  deviceAlerts: boolean
 }
 
 const KEY = 'kora-state-v3'
@@ -152,11 +167,15 @@ const DEVICE_KEY = 'kora-device-id'
 const OFFLINE_CAT_KEY = 'kora-offline-catalog-v1'
 const OFFLINE_SESSION_KEY = 'kora-offline-session-v1'
 const PENDING_PROGRESS_KEY = 'kora-pending-progress-v1'
+const FIRED_ALERTS_KEY = 'kora-fired-alerts-v1'
+const WHO_WATCHING_KEY = 'kora-who-watching'
 
 type PendingProgressItem = {
   profileId: string
   titleId: number
   positionSec: number
+  seasonNum?: number
+  episodeNum?: number
 }
 
 function queuePendingProgress(entry: PendingProgressItem) {
@@ -164,10 +183,15 @@ function queuePendingProgress(entry: PendingProgressItem) {
     const raw = localStorage.getItem(PENDING_PROGRESS_KEY)
     const list: PendingProgressItem[] = raw ? JSON.parse(raw) : []
     const filtered = (Array.isArray(list) ? list : []).filter(
-      x => !(x.profileId === entry.profileId && x.titleId === entry.titleId)
+      x => !(
+        x.profileId === entry.profileId
+        && x.titleId === entry.titleId
+        && (x.seasonNum || 0) === (entry.seasonNum || 0)
+        && (x.episodeNum || 0) === (entry.episodeNum || 0)
+      )
     )
     filtered.push(entry)
-    localStorage.setItem(PENDING_PROGRESS_KEY, JSON.stringify(filtered.slice(-50)))
+    localStorage.setItem(PENDING_PROGRESS_KEY, JSON.stringify(filtered.slice(-60)))
   } catch { /* ignoré */ }
 }
 
@@ -329,7 +353,9 @@ const init: State = {
   referralCode: '',
   rentals: [],
   giftCodes: [],
-  premiereReminders: []
+  premiereReminders: [],
+  followedCreators: [],
+  deviceAlerts: false
 }
 
 function loadPrefs(): State {
@@ -345,6 +371,7 @@ function loadPrefs(): State {
       subSize: parsed.subSize || 'normal',
       defaultQuality: parsed.defaultQuality || 'Auto',
       dataSaver: Boolean(parsed.dataSaver),
+      deviceAlerts: Boolean(parsed.deviceAlerts),
       autoNext: parsed.autoNext ?? true,
       recentSearches: Array.isArray(parsed.recentSearches) ? parsed.recentSearches : []
     }
@@ -408,6 +435,11 @@ type Ctx = {
   redeemGiftCode: (code: string) => Promise<{ ok: boolean; error?: string }>
   applyReferralCode: (code: string) => Promise<{ ok: boolean; error?: string; message?: string }>
   togglePremiereReminder: (titleId: number) => Promise<void>
+  toggleFollowCreator: (creatorId: string, label?: string) => Promise<void>
+  enableDeviceAlerts: (on: boolean) => Promise<void>
+  whoIsWatchingOpen: boolean
+  openWhoIsWatching: () => void
+  confirmWhoIsWatching: (profileId: string) => void
   installPromptAvailable: boolean
   triggerInstallApp: () => Promise<'installed' | 'ios-guide' | 'unavailable'>
   unreadCount: number
@@ -457,6 +489,7 @@ export function Provider({ children }: { children: ReactNode }) {
   const [maintenanceMessage, setMaintenanceMessage] = useState('Nous effectuons une mise à jour pour améliorer votre expérience cinéma sur Kora. Le service sera de retour très bientôt.')
   const [role, setRole] = useState('user')
   const [toasts, setToasts] = useState<Toast[]>([])
+  const [whoIsWatchingOpen, setWhoIsWatchingOpen] = useState(false)
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null)
   const [isStandaloneApp, setIsStandaloneApp] = useState(() => {
     if (typeof window === 'undefined') return false
@@ -515,11 +548,12 @@ export function Provider({ children }: { children: ReactNode }) {
         subSize: st.subSize,
         defaultQuality: st.defaultQuality,
         dataSaver: st.dataSaver,
+        deviceAlerts: st.deviceAlerts,
         autoNext: st.autoNext,
         recentSearches: st.recentSearches
       }))
     } catch { /* stockage indisponible */ }
-  }, [st.theme, st.subLang, st.audioLang, st.subSize, st.defaultQuality, st.dataSaver, st.autoNext, st.recentSearches])
+  }, [st.theme, st.subLang, st.audioLang, st.subSize, st.defaultQuality, st.dataSaver, st.deviceAlerts, st.autoNext, st.recentSearches])
 
   const reloadCatalog = useCallback(() => {
     loadCatalog().then(setCat).catch(() => setCat({ items: [], hero: 0, rows: {} }))
@@ -743,6 +777,7 @@ export function Provider({ children }: { children: ReactNode }) {
         rentals: mappedRentals,
         giftCodes: mappedGifts,
         premiereReminders: Array.isArray(d.premiere_reminders) ? d.premiere_reminders.map(Number) : s.premiereReminders,
+        followedCreators: Array.isArray(d.followed_creators) ? d.followed_creators.map(String) : s.followedCreators,
         ...(d.profiles?.length ? {
           cur: d.profiles.some((p: any) => p.id === s.cur) ? s.cur : d.profiles[0].id,
           subLang: d.profiles[0].subtitle_lang || s.subLang,
@@ -756,12 +791,31 @@ export function Provider({ children }: { children: ReactNode }) {
             kid: !!p.is_kid,
             hasPin: !!p.has_pin,
             list: mine(d.my_list, p.id).map((x: any) => x.title_id),
-            hist: Object.fromEntries(mine(d.watch_progress, p.id).filter((x: any) => x.episode_id === 0).map((x: any) => [x.title_id, x.position_sec])),
-            epHist: {},
+            hist: Object.fromEntries(mine(d.watch_progress, p.id).filter((x: any) => Number(x.episode_id) === 0).map((x: any) => [x.title_id, x.position_sec])),
+            epHist: Object.fromEntries(
+              mine(d.watch_progress, p.id)
+                .filter((x: any) => Number(x.episode_id) > 0 && x.season_num && x.episode_num)
+                .map((x: any) => [`${x.title_id}:${x.season_num}:${x.episode_num}`, x.position_sec])
+            ),
+            lastEp: Object.fromEntries(
+              mine(d.watch_progress, p.id)
+                .filter((x: any) => Number(x.episode_id) === 0 && x.season_num && x.episode_num)
+                .map((x: any) => [x.title_id, { s: Number(x.season_num), e: Number(x.episode_num) }])
+            ),
             rate: Object.fromEntries(mine(d.ratings, p.id).map((x: any) => [x.title_id, x.value]))
           }))
         } : {})
       }))
+
+      // Écran « Qui regarde Kora ? » au lancement lorsqu'il y a plusieurs profils ou un code PIN
+      if (Array.isArray(d.profiles) && (d.profiles.length > 1 || d.profiles.some((p: any) => p.has_pin))) {
+        try {
+          const already = sessionStorage.getItem(WHO_WATCHING_KEY)
+          if (already !== session.user.id && !/^#\/(regarder|admin|connexion|inscription|reinitialisation|confirmation)/.test(location.hash)) {
+            setWhoIsWatchingOpen(true)
+          }
+        } catch { /* ignoré */ }
+      }
     })()
   }, [session?.user.id])
 
@@ -799,6 +853,65 @@ export function Provider({ children }: { children: ReactNode }) {
   const isIosBrowser = typeof navigator !== 'undefined' && /iPhone|iPad|iPod/i.test(navigator.userAgent)
   const installPromptAvailable = !isStandaloneApp && (Boolean(deferredPrompt) || isIosBrowser)
   const unreadCount = session ? st.notifications.filter(n => !n.read).length : 0
+
+  // Alertes système (navigateur / application installée) pour les nouvelles sorties et avant-premières imminentes
+  useEffect(() => {
+    if (!session || !st.deviceAlerts || typeof Notification === 'undefined' || Notification.permission !== 'granted') return
+    let fired: string[] = []
+    try { fired = JSON.parse(localStorage.getItem(FIRED_ALERTS_KEY) || '[]') } catch { fired = [] }
+    const seen = new Set(Array.isArray(fired) ? fired : [])
+    const toPush: { key: string; title: string; body: string; url: string }[] = []
+
+    const recentCutoff = Date.now() - 12 * 3_600_000
+    for (const n of st.notifications) {
+      if (n.read || n.kind !== 'release') continue
+      if (new Date(n.date).getTime() < recentCutoff) continue
+      const key = `notif:${n.id}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      toPush.push({ key, title: n.title, body: n.body, url: n.link || '#/' })
+    }
+
+    for (const tid of st.premiereReminders) {
+      const it = items.find(x => x.id === tid)
+      if (!it?.premiereAt) continue
+      const diffMs = new Date(it.premiereAt).getTime() - Date.now()
+      if (diffMs > -15 * 60_000 && diffMs <= 20 * 60_000) {
+        const key = `prem:${tid}:${it.premiereAt}`
+        if (!seen.has(key)) {
+          seen.add(key)
+          toPush.push({
+            key,
+            title: `Avant-première Kora : ${it.title}`,
+            body: diffMs <= 0 ? 'La salle virtuelle est ouverte ! Rejoignez la projection.' : 'La séance commence dans quelques minutes sur Kora.',
+            url: `#/titre/${it.id}`
+          })
+        }
+      }
+    }
+
+    if (!toPush.length) return
+    try {
+      localStorage.setItem(FIRED_ALERTS_KEY, JSON.stringify(Array.from(seen).slice(-80)))
+    } catch { /* ignoré */ }
+
+    for (const alert of toPush.slice(0, 2)) {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.ready
+          .then(reg => reg.showNotification(alert.title, {
+            body: alert.body,
+            icon: '/icons/icon-192.png',
+            tag: alert.key,
+            data: { url: alert.url }
+          }))
+          .catch(() => {
+            try { new Notification(alert.title, { body: alert.body, icon: '/icons/icon-192.png' }) } catch { /* ignoré */ }
+          })
+      } else {
+        try { new Notification(alert.title, { body: alert.body, icon: '/icons/icon-192.png' }) } catch { /* ignoré */ }
+      }
+    }
+  }, [session?.user.id, st.deviceAlerts, st.notifications, st.premiereReminders, items])
 
   // Synchroniser automatiquement les progressions enregistrées hors ligne dès le retour du réseau
   useEffect(() => {
@@ -888,6 +1001,69 @@ export function Provider({ children }: { children: ReactNode }) {
       await apiPost('/api/me?action=toggle-reminder', { titleId, remove: has })
       toast(has ? 'Rappel retiré.' : 'Rappel activé ! Vous serez averti dès l’ouverture de la séance.', 'ok')
     },
+    toggleFollowCreator: async (creatorId, label) => {
+      if (!requireAuth('suivre cette chaîne')) return
+      if (!creatorId) return
+      const has = st.followedCreators.includes(creatorId)
+      setSt(s => ({
+        ...s,
+        followedCreators: has
+          ? s.followedCreators.filter(x => x !== creatorId)
+          : [...s.followedCreators, creatorId]
+      }))
+      const res = await apiPost('/api/me?action=toggle-follow', { creatorId, remove: has })
+      if (!res.ok) {
+        setSt(s => ({
+          ...s,
+          followedCreators: has
+            ? [...s.followedCreators, creatorId]
+            : s.followedCreators.filter(x => x !== creatorId)
+        }))
+        toast(res.data?.error || 'Action impossible pour le moment.', 'err')
+        return
+      }
+      toast(
+        has
+          ? `Vous ne suivez plus ${label || 'cette chaîne'}.`
+          : `Abonné à ${label || 'cette chaîne'} ! Vous serez prévenu à chaque nouvelle sortie.`,
+        'ok'
+      )
+    },
+    enableDeviceAlerts: async on => {
+      if (!on) {
+        setSt(s => ({ ...s, deviceAlerts: false }))
+        toast('Alertes sur cet appareil désactivées.', 'info')
+        return
+      }
+      if (typeof Notification === 'undefined') {
+        toast('Votre navigateur ne prend pas en charge les alertes système.', 'err')
+        return
+      }
+      if (Notification.permission === 'granted') {
+        setSt(s => ({ ...s, deviceAlerts: true }))
+        toast('Alertes de sorties activées sur cet appareil !', 'ok')
+        return
+      }
+      const perm = await Notification.requestPermission().catch(() => 'denied' as NotificationPermission)
+      if (perm === 'granted') {
+        setSt(s => ({ ...s, deviceAlerts: true }))
+        toast('Alertes de sorties activées sur cet appareil !', 'ok')
+      } else {
+        setSt(s => ({ ...s, deviceAlerts: false }))
+        toast('Autorisez les notifications dans votre navigateur pour recevoir les alertes.', 'err')
+      }
+    },
+    whoIsWatchingOpen,
+    openWhoIsWatching: () => setWhoIsWatchingOpen(true),
+    confirmWhoIsWatching: profileId => {
+      setSt(s => ({ ...s, cur: profileId }))
+      setWhoIsWatchingOpen(false)
+      if (session?.user?.id) {
+        try { sessionStorage.setItem(WHO_WATCHING_KEY, session.user.id) } catch { /* ignoré */ }
+      }
+      const p = st.profiles.find(x => x.id === profileId)
+      if (p) toast(`Bon cinéma, ${p.name} !`, 'ok')
+    },
     installPromptAvailable,
     triggerInstallApp: async () => {
       if (deferredPrompt) {
@@ -914,7 +1090,11 @@ export function Provider({ children }: { children: ReactNode }) {
     reloadCatalog,
     signOut: async () => {
       await apiPost('/api/auth?action=logout')
-      try { localStorage.removeItem(OFFLINE_SESSION_KEY) } catch { /* ignoré */ }
+      try {
+        localStorage.removeItem(OFFLINE_SESSION_KEY)
+        sessionStorage.removeItem(WHO_WATCHING_KEY)
+      } catch { /* ignoré */ }
+      setWhoIsWatchingOpen(false)
       setSession(null)
       setRole('user')
       setSt(s0 => ({ ...init, theme: s0.theme }))
@@ -934,14 +1114,23 @@ export function Provider({ children }: { children: ReactNode }) {
       upd(p => ({
         ...p,
         hist: { ...p.hist, [id]: sec },
-        ...(season && episode ? { epHist: { ...p.epHist, [`${id}:${season}:${episode}`]: sec } } : {})
+        ...(season && episode ? {
+          epHist: { ...p.epHist, [`${id}:${season}:${episode}`]: sec },
+          lastEp: { ...(p.lastEp || {}), [id]: { s: season, e: episode } }
+        } : {})
       }))
       if (rid) {
+        const payload: PendingProgressItem = {
+          profileId: rid,
+          titleId: id,
+          positionSec: sec,
+          ...(season && episode ? { seasonNum: season, episodeNum: episode } : {})
+        }
         if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-          queuePendingProgress({ profileId: rid, titleId: id, positionSec: sec })
+          queuePendingProgress(payload)
         } else {
-          apiPost('/api/me?action=progress', { profileId: rid, titleId: id, positionSec: sec }).then(r => {
-            if (!r.ok && r.status === 0) queuePendingProgress({ profileId: rid, titleId: id, positionSec: sec })
+          apiPost('/api/me?action=progress', payload).then(r => {
+            if (!r.ok && r.status === 0) queuePendingProgress(payload)
           })
         }
       }
@@ -951,14 +1140,17 @@ export function Provider({ children }: { children: ReactNode }) {
       upd(p => {
         const next = { ...p.hist }
         delete next[id]
-        return { ...p, hist: next }
+        const nextEp = Object.fromEntries(Object.entries(p.epHist || {}).filter(([k]) => !k.startsWith(`${id}:`)))
+        const nextLast = { ...(p.lastEp || {}) }
+        delete nextLast[id]
+        return { ...p, hist: next, epHist: nextEp, lastEp: nextLast }
       })
       if (rid) apiPost('/api/me?action=remove-history', { profileId: rid, titleId: id })
       toast('Retiré de l’historique.', 'info')
     },
     clearHistory: () => {
       if (!requireAuth('effacer votre historique')) return
-      upd(p => ({ ...p, hist: {}, epHist: {} }))
+      upd(p => ({ ...p, hist: {}, epHist: {}, lastEp: {} }))
       if (rid) apiPost('/api/me?action=remove-history', { profileId: rid })
       toast('Historique effacé.', 'info')
     },

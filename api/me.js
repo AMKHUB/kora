@@ -27,11 +27,11 @@ export default async function handler(req, res) {
 
   // GET pur
   if (req.method === 'GET' && action === 'sync') {
-    const [acc, prof, list, prog, rat, sub, pay, dev, notif, rents, gifts, rems, refCode] = await Promise.all([
+    const [acc, prof, list, prog, rat, sub, pay, dev, notif, rents, gifts, rems, follows, refCode] = await Promise.all([
       db.from('accounts').select('role,name,country,referral_code,referred_by').eq('id', uid).maybeSingle(),
       db.from('profiles').select('id,name,avatar,is_kid,pin_hash,subtitle_lang,audio_lang,subtitle_size,autoplay_next').eq('account_id', uid).order('created_at'),
       db.from('my_list').select('profile_id,title_id'),
-      db.from('watch_progress').select('profile_id,title_id,episode_id,position_sec'),
+      db.from('watch_progress').select('profile_id,title_id,episode_id,season_num,episode_num,position_sec'),
       db.from('ratings').select('profile_id,title_id,value'),
       db.from('subscriptions').select('plan_id,status,current_period_end,cancel_at_period_end').eq('account_id', uid).eq('status', 'active').order('id', { ascending: false }).limit(1),
       db.from('payments').select('id,amount_xof,provider,provider_ref,status,purchase_kind,target_title_id,gift_code,created_at').eq('account_id', uid).order('created_at', { ascending: false }).limit(20),
@@ -40,6 +40,7 @@ export default async function handler(req, res) {
       db.from('title_rentals').select('id,title_id,amount_xof,expires_at,created_at').eq('account_id', uid).gt('expires_at', new Date().toISOString()).order('expires_at', { ascending: false }).then(r => r, () => ({ data: [] })),
       db.from('gift_codes').select('code,plan_id,duration_days,amount_xof,recipient_note,status,redeemed_at,created_at').eq('purchaser_id', uid).order('created_at', { ascending: false }).limit(20).then(r => r, () => ({ data: [] })),
       db.from('premiere_reminders').select('title_id').eq('account_id', uid).then(r => r, () => ({ data: [] })),
+      db.from('creator_follows').select('creator_id').eq('follower_id', uid).then(r => r, () => ({ data: [] })),
       db.rpc('ensure_referral_code').then(r => r, () => ({ data: null }))
     ])
 
@@ -64,7 +65,8 @@ export default async function handler(req, res) {
       notifications: notif?.data || [],
       rentals: rents?.data || [],
       gift_codes: gifts?.data || [],
-      premiere_reminders: (rems?.data || []).map(x => x.title_id)
+      premiere_reminders: (rems?.data || []).map(x => x.title_id),
+      followed_creators: (follows?.data || []).map(x => x.creator_id)
     })
   }
 
@@ -112,14 +114,48 @@ export default async function handler(req, res) {
     if (!UUID_RE.test(String(body.profileId || '')) || !Number.isInteger(titleId) || titleId <= 0) {
       return sendJson(res, 400, { error: 'Paramètres invalides.' })
     }
-    const { error } = await db.from('watch_progress').upsert({
-      profile_id: body.profileId,
-      title_id: titleId,
-      episode_id: 0,
-      position_sec: Math.max(0, Math.min(86400, Math.floor(Number(body.positionSec) || 0))),
-      updated_at: new Date().toISOString()
-    })
+    const pos = Math.max(0, Math.min(86400, Math.floor(Number(body.positionSec) || 0)))
+    const seasonNum = body.seasonNum ? Math.max(1, Math.min(99, Math.floor(Number(body.seasonNum)))) : null
+    const epNum = body.episodeNum ? Math.max(1, Math.min(999, Math.floor(Number(body.episodeNum)))) : null
+    const nowIso = new Date().toISOString()
+
+    const rows = [
+      {
+        profile_id: body.profileId,
+        title_id: titleId,
+        episode_id: 0,
+        season_num: seasonNum,
+        episode_num: epNum,
+        position_sec: pos,
+        updated_at: nowIso
+      }
+    ]
+    if (seasonNum && epNum) {
+      rows.push({
+        profile_id: body.profileId,
+        title_id: titleId,
+        episode_id: seasonNum * 10000 + epNum,
+        season_num: seasonNum,
+        episode_num: epNum,
+        position_sec: pos,
+        updated_at: nowIso
+      })
+    }
+    const { error } = await db.from('watch_progress').upsert(rows)
     if (error) return safeError(res, 400, 'Impossible d’enregistrer la progression.', error)
+    return sendJson(res, 200, { ok: true })
+  }
+
+  if (action === 'toggle-follow') {
+    const creatorId = String(body.creatorId || '').trim()
+    if (!UUID_RE.test(creatorId) || creatorId === uid) {
+      return sendJson(res, 400, { error: 'Chaîne créateur invalide.' })
+    }
+    if (body.unfollow) {
+      await db.from('creator_follows').delete().match({ follower_id: uid, creator_id: creatorId })
+    } else {
+      await db.from('creator_follows').upsert({ follower_id: uid, creator_id: creatorId })
+    }
     return sendJson(res, 200, { ok: true })
   }
 

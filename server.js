@@ -63,7 +63,7 @@ app.use((req, res, next) => {
 })
 app.use(compression())
 app.use(express.json({
-  limit: '512kb',
+  limit: '2mb',
   verify: (req, _res, buf) => {
     req.rawBody = buf
   }

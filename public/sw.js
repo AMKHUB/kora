@@ -165,3 +165,25 @@ self.addEventListener('fetch', event => {
     })())
   }
 })
+
+self.addEventListener('notificationclick', event => {
+  event.notification.close()
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/#/'
+  event.waitUntil((async () => {
+    const allClients = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    for (const client of allClients) {
+      if ('focus' in client) {
+        await client.focus()
+        if (targetUrl.startsWith('#')) {
+          client.navigate('/' + targetUrl).catch(() => {})
+        } else {
+          client.navigate(targetUrl).catch(() => {})
+        }
+        return
+      }
+    }
+    if (self.clients.openWindow) {
+      await self.clients.openWindow(targetUrl.startsWith('#') ? '/' + targetUrl : targetUrl)
+    }
+  })())
+})
