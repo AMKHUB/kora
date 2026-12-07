@@ -202,6 +202,63 @@ export function Home() {
     return () => clearInterval(h)
   }, [heroes.length, paused])
 
+  // Axe 1 : Recommandations personnalisées (« Recommandé pour <Profil> » & « Parce que vous avez aimé… »)
+  // Placé avant tout return conditionnel pour respecter strictement l'ordre des Hooks React.
+  const { recommendedIds, seedLikedItem, becauseYouLikedIds } = useMemo(() => {
+    if (!session || !items.length) {
+      return { recommendedIds: [] as number[], seedLikedItem: null as Item | null, becauseYouLikedIds: [] as number[] }
+    }
+    const dislikedIds = new Set(Object.entries(profile.rate || {}).filter(([, v]) => v === 'no').map(([k]) => Number(k)))
+    const likedItems = items.filter(i => {
+      const r = profile.rate?.[i.id]
+      return r === 'love' || r === 'like' || profile.list.includes(i.id) || (profile.hist[i.id] || 0) > 120
+    })
+    if (!likedItems.length) return { recommendedIds: [] as number[], seedLikedItem: null as Item | null, becauseYouLikedIds: [] as number[] }
+
+    const genreScore = new Map<string, number>()
+    const countryScore = new Map<string, number>()
+    const dirSet = new Set<string>()
+    for (const li of likedItems) {
+      const weight = profile.rate?.[li.id] === 'love' ? 3 : 2
+      li.genres.forEach(g => genreScore.set(g, (genreScore.get(g) || 0) + weight))
+      countryScore.set(li.country, (countryScore.get(li.country) || 0) + 1)
+      if (li.director) dirSet.add(li.director)
+    }
+
+    const alreadyRatedOrWatched = new Set([
+      ...Object.keys(profile.hist).map(Number).filter(id => (profile.hist[id] || 0) > 300),
+      ...dislikedIds
+    ])
+
+    const scored = items
+      .filter(i => !alreadyRatedOrWatched.has(i.id))
+      .map(i => {
+        let s = 0
+        i.genres.forEach(g => { s += genreScore.get(g) || 0 })
+        s += countryScore.get(i.country) || 0
+        if (i.director && dirSet.has(i.director)) s += 3
+        if (i.isNew) s += 0.5
+        return { id: i.id, s }
+      })
+      .filter(x => x.s > 0)
+      .sort((a, b) => b.s - a.s)
+      .slice(0, 12)
+      .map(x => x.id)
+
+    const explicitLoved = items.find(i => profile.rate?.[i.id] === 'love') || items.find(i => profile.rate?.[i.id] === 'like') || likedItems[0]
+    const becauseIds = explicitLoved
+      ? items
+          .filter(i => i.id !== explicitLoved.id && !dislikedIds.has(i.id) && (
+            i.genres.some(g => explicitLoved.genres.includes(g)) ||
+            (explicitLoved.director && i.director === explicitLoved.director)
+          ))
+          .slice(0, 10)
+          .map(i => i.id)
+      : []
+
+    return { recommendedIds: scored, seedLikedItem: explicitLoved || null, becauseYouLikedIds: becauseIds }
+  }, [session, items, profile.rate, profile.list, profile.hist])
+
   if (!cat) return <p className="page mu">Chargement du catalogue Kora…</p>
 
   if (!items.length) {
@@ -253,60 +310,6 @@ export function Home() {
     ...(cat.rows.malifilms || []),
     ...(cat.rows.africa || [])
   ])]
-
-  // Axe 1 : Recommandations personnalisées (« Recommandé pour <Profil> » & « Parce que vous avez aimé… »)
-  const { recommendedIds, seedLikedItem, becauseYouLikedIds } = useMemo(() => {
-    if (!session) return { recommendedIds: [] as number[], seedLikedItem: null as Item | null, becauseYouLikedIds: [] as number[] }
-    const dislikedIds = new Set(Object.entries(profile.rate || {}).filter(([, v]) => v === 'no').map(([k]) => Number(k)))
-    const likedItems = items.filter(i => {
-      const r = profile.rate?.[i.id]
-      return r === 'love' || r === 'like' || profile.list.includes(i.id) || (profile.hist[i.id] || 0) > 120
-    })
-    if (!likedItems.length) return { recommendedIds: [] as number[], seedLikedItem: null as Item | null, becauseYouLikedIds: [] as number[] }
-
-    const genreScore = new Map<string, number>()
-    const countryScore = new Map<string, number>()
-    const dirSet = new Set<string>()
-    for (const li of likedItems) {
-      const weight = profile.rate?.[li.id] === 'love' ? 3 : 2
-      li.genres.forEach(g => genreScore.set(g, (genreScore.get(g) || 0) + weight))
-      countryScore.set(li.country, (countryScore.get(li.country) || 0) + 1)
-      if (li.director) dirSet.add(li.director)
-    }
-
-    const alreadyRatedOrWatched = new Set([
-      ...Object.keys(profile.hist).map(Number).filter(id => (profile.hist[id] || 0) > 300),
-      ...dislikedIds
-    ])
-
-    const scored = items
-      .filter(i => !alreadyRatedOrWatched.has(i.id))
-      .map(i => {
-        let s = 0
-        i.genres.forEach(g => { s += genreScore.get(g) || 0 })
-        s += countryScore.get(i.country) || 0
-        if (i.director && dirSet.has(i.director)) s += 3
-        if (i.isNew) s += 0.5
-        return { id: i.id, s }
-      })
-      .filter(x => x.s > 0)
-      .sort((a, b) => b.s - a.s)
-      .slice(0, 12)
-      .map(x => x.id)
-
-    const explicitLoved = items.find(i => profile.rate?.[i.id] === 'love') || items.find(i => profile.rate?.[i.id] === 'like') || likedItems[0]
-    const becauseIds = explicitLoved
-      ? items
-          .filter(i => i.id !== explicitLoved.id && !dislikedIds.has(i.id) && (
-            i.genres.some(g => explicitLoved.genres.includes(g)) ||
-            (explicitLoved.director && i.director === explicitLoved.director)
-          ))
-          .slice(0, 10)
-          .map(i => i.id)
-      : []
-
-    return { recommendedIds: scored, seedLikedItem: explicitLoved || null, becauseYouLikedIds: becauseIds }
-  }, [session, items, profile.rate, profile.list, profile.hist])
 
   const filteredItems = filter === 'all'
     ? []

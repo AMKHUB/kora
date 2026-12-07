@@ -123,12 +123,20 @@ self.addEventListener('fetch', event => {
   ) {
     event.respondWith((async () => {
       const cached = await caches.match(req)
-      if (cached) return cached
+      if (cached) {
+        const cachedCt = (cached.headers.get('content-type') || '').toLowerCase()
+        const badHtmlForAsset = url.pathname.startsWith('/assets/') && cachedCt.includes('text/html')
+        if (!badHtmlForAsset) return cached
+      }
       const net = await fetch(req)
       if (net && net.ok) {
-        const shellName = await resolveShellCache()
-        const cache = await caches.open(shellName)
-        cache.put(req, net.clone()).catch(() => {})
+        const ct = (net.headers.get('content-type') || '').toLowerCase()
+        const validAsset = !url.pathname.startsWith('/assets/') || !ct.includes('text/html')
+        if (validAsset) {
+          const shellName = await resolveShellCache()
+          const cache = await caches.open(shellName)
+          cache.put(req, net.clone()).catch(() => {})
+        }
       }
       return net
     })())
