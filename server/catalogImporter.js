@@ -805,7 +805,17 @@ export async function mirrorExternalImageToSupabase(db, imageUrl, folder = 'impo
   } catch {
     return ''
   }
-  if (u.protocol !== 'https:' || !TRUSTED_IMAGE_HOST_RE.test(u.hostname)) {
+  if (u.protocol !== 'https:') return ''
+
+  // Affiche déjà hébergée sur Kora (importée à l'étape précédente) : on la conserve telle quelle
+  try {
+    const sbUrl = String(process.env.SUPABASE_URL || '').trim().replace(/\/$/, '')
+    if (sbUrl && u.origin === new URL(sbUrl).origin && u.pathname.startsWith('/storage/v1/object/public/posters/')) {
+      return raw
+    }
+  } catch { /* ignoré */ }
+
+  if (!TRUSTED_IMAGE_HOST_RE.test(u.hostname)) {
     return ''
   }
 

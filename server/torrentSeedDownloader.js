@@ -1205,7 +1205,10 @@ export async function handleTorrentSeedAction({ req, res, action, body, ctx, isA
       const fileEntry = manifest.files[Number(body.fileIndex)]
       if (!fileEntry) return sendJson(res, 400, { error: 'Épisode introuvable dans ce fichier .torrent.' })
 
-      const cleanName = safeName(fileEntry.fileName)
+      // Conserver l'extension vidéo même si le nom de release est très long (safeName tronque à 80 car.)
+      const rawExt = (String(fileEntry.fileName).match(/\.([A-Za-z0-9]{2,4})$/) || [])[1] || 'mp4'
+      const baseClean = safeName(String(fileEntry.fileName).replace(/\.[A-Za-z0-9]{2,4}$/, '')).slice(0, 60)
+      const cleanName = `${baseClean}.${rawExt.toLowerCase()}`
       const objectKey = isAdmin
         ? `imports/tor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${cleanName}`
         : `creator/${uid}/tor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}-${cleanName}`
