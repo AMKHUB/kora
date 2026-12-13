@@ -1,6 +1,10 @@
 {
   "framework": "vite",
   "outputDirectory": "dist",
+  "functions": {
+    "api/admin.js": { "maxDuration": 60 },
+    "api/studio.js": { "maxDuration": 60 }
+  },
   "rewrites": [
     { "source": "/api/webhooks/ligdicash", "destination": "/api/checkout?action=callback" },
     { "source": "/s/:id", "destination": "/api/catalog?action=share&id=:id" },

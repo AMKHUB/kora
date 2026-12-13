@@ -49,6 +49,8 @@ type EpisodeDraft = {
   hasUploadedVideo?: boolean
   webSeedUrl?: string
   sizeBytes?: number
+  uploadedStoragePath?: string
+  mime?: string
   subFile?: File | null
   subLang?: string
   aiSubBusy?: boolean
@@ -1003,6 +1005,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   const [mainVideoFile, setMainVideoFile] = useState<File | null>(null)
   const [mainVideoPreview, setMainVideoPreview] = useState('')
   const [mainWebSeedUrl, setMainWebSeedUrl] = useState('')
+  const [mainUploadedAsset, setMainUploadedAsset] = useState<{ storage_path: string; size_bytes: number; mime: string } | null>(null)
   const [torrentOpen, setTorrentOpen] = useState(false)
   const [subFile, setSubFile] = useState<File | null>(null)
   const [subLang, setSubLang] = useState('fr')
@@ -1152,6 +1155,13 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
       }
     }
     setMainWebSeedUrl(p.mainWebSeedUrl || '')
+    if (p.mainUploadedStoragePath) {
+      setMainUploadedAsset({
+        storage_path: p.mainUploadedStoragePath,
+        size_bytes: p.mainUploadedSizeBytes || 0,
+        mime: p.mainUploadedMime || 'video/mp4'
+      })
+    }
     if (p.mainVideoFile) {
       setMainVideoFile(p.mainVideoFile)
       setMainVideoPreview(URL.createObjectURL(p.mainVideoFile))
@@ -1167,12 +1177,15 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         intro_end_sec: 75,
         file: ep.videoFile || undefined,
         videoPreviewUrl: ep.videoFile ? URL.createObjectURL(ep.videoFile) : undefined,
+        hasUploadedVideo: Boolean(ep.uploadedStoragePath),
+        uploadedStoragePath: ep.uploadedStoragePath || undefined,
+        mime: ep.mime || 'video/mp4',
         webSeedUrl: ep.webSeedUrl || undefined,
         sizeBytes: ep.sizeBytes || 0
       })))
     }
     setTorrentOpen(false)
-    setYtImportMsg('Fiche, page de couverture et vidéos importées depuis votre .torrent ! Vous pouvez ajuster les détails ou publier directement.')
+    setYtImportMsg('Fiche, page de couverture et vidéos téléchargées via les seeds prêtes dans l’assistant Studio !')
   }
 
   const addEpisodeRow = (seasonNum?: number) => {
@@ -1254,6 +1267,12 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
             setStatusMsg(`Envoi vidéo S${ep.season}E${ep.number} (${ep.file.name})…`)
             const up = await uploadSignedAsset('videos', `ep-s${ep.season}e${ep.number}`, ep.file)
             videoAsset = { storage_path: up.path, size_bytes: ep.file.size, mime: ep.file.type }
+          } else if (ep.uploadedStoragePath) {
+            videoAsset = {
+              storage_path: ep.uploadedStoragePath,
+              size_bytes: ep.sizeBytes || 0,
+              mime: ep.mime || 'video/mp4'
+            }
           }
           epPayloads.push({
             localId: ep.localId,
@@ -1274,6 +1293,8 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         setStatusMsg(`Envoi de la vidéo ${mainVideoFile.name}…`); setProgressPct(65)
         const up = await uploadSignedAsset('videos', 'film', mainVideoFile)
         mainVideoAsset = { storage_path: up.path, size_bytes: mainVideoFile.size, mime: mainVideoFile.type }
+      } else if (mainUploadedAsset) {
+        mainVideoAsset = mainUploadedAsset
       }
 
       setStatusMsg('Enregistrement de la fiche et du synopsis…'); setProgressPct(88)
@@ -1397,12 +1418,13 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
                     </button>
                   </div>
                   <p className="mu" style={{ fontSize: '0.84rem' }}>
-                    Chargez un fichier <code>.torrent</code> pour détecter le titre et les épisodes, rechercher automatiquement la page de couverture et le synopsis en ligne, puis téléverser vos vidéos.
+                    Chargez un fichier <code>.torrent</code> : Kora télécharge directement les épisodes contenus dans le torrent via les seeds, les téléverse sur la plateforme et récupère automatiquement la couverture et le synopsis.
                   </p>
                   {torrentOpen && (
                     <TorrentAndMetadataImporter
                       mode="studio"
                       onStudioApply={applyTorrentPayload}
+                      onStudioPublished={onSaved}
                     />
                   )}
                 </div>

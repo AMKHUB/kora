@@ -1040,14 +1040,44 @@ th { color: var(--st-muted); font-size: 0.74rem; text-transform: uppercase; lett
 .torrent-ep-list {
   display: grid;
   gap: 6px;
-  max-height: 240px;
+  max-height: 280px;
   overflow-y: auto;
+}
+.torrent-ep-card {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--st-border);
 }
 .torrent-ep-row {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto auto 1fr auto;
   align-items: center;
   gap: 8px;
+}
+.seed-transfer-banner {
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(242, 195, 52, 0.12) 0%, var(--st-surface) 100%);
+  border: 1px solid rgba(242, 195, 52, 0.45);
+}
+.err-pill {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(222, 19, 16, 0.18);
+  color: #F26D6A;
+  font-weight: 600;
+}
+.dl-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+.dl-progress-fill {
+  height: 100%;
+  background: #F2C334;
+  transition: width 0.2s ease;
 }
 .row-between {
   display: flex;

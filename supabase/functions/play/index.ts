@@ -43,13 +43,28 @@ function encodeS3Path(pathStr: string): string {
   return String(pathStr).split('/').map(encodeRfc3986).join('/')
 }
 
+type R2Cfg = {
+  account_id: string
+  bucket_name: string
+  access_key_id: string
+  secret_access_key: string
+}
+
+function stripR2Prefix(raw: string): string {
+  let s = String(raw || '').trim()
+  if (s.startsWith('r2:')) s = s.slice(3)
+  while (s.startsWith('/')) s = s.slice(1)
+  return s
+}
+
 async function signR2S3Url(
-  cfg: { account_id: string; bucket_name: string; access_key_id: string; secret_access_key: string },
-  method: 'GET' | 'PUT',
+  cfg: R2Cfg,
+  method: 'GET' | 'PUT' | 'POST' | 'DELETE',
   objectKey: string,
-  expiresInSec = 7200
+  expiresInSec = 7200,
+  extraQuery: [string, string][] = []
 ): Promise<string> {
-  const cleanKey = String(objectKey || '').replace(/^r2:/, '').replace(/^\/+/, '')
+  const cleanKey = stripR2Prefix(objectKey)
   const host = `${cfg.account_id}.r2.cloudflarestorage.com`
   const region = 'auto'
   const service = 's3'
@@ -59,16 +74,18 @@ async function signR2S3Url(
   const credentialScope = `${dateStamp}/${region}/${service}/aws4_request`
   const canonicalUri = `/${encodeRfc3986(cfg.bucket_name)}/${encodeS3Path(cleanKey)}`
 
-  const queryParams = [
+  const queryParams: [string, string][] = [
     ['X-Amz-Algorithm', 'AWS4-HMAC-SHA256'],
     ['X-Amz-Credential', `${cfg.access_key_id}/${credentialScope}`],
     ['X-Amz-Date', amzDate],
     ['X-Amz-Expires', String(Math.min(86400, Math.max(60, expiresInSec)))],
-    ['X-Amz-SignedHeaders', 'host']
+    ['X-Amz-SignedHeaders', 'host'],
+    ...extraQuery
   ]
   const canonicalQuery = queryParams
-    .map(([k, v]) => `${encodeRfc3986(k)}=${encodeRfc3986(v)}`)
-    .sort()
+    .map(([k, v]) => [encodeRfc3986(k), encodeRfc3986(v)] as [string, string])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0))
+    .map(([k, v]) => `${k}=${v}`)
     .join('&')
 
   const canonicalRequest = [
@@ -96,6 +113,30 @@ async function signR2S3Url(
   return `https://${host}${canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`
 }
 
+function validateAuthorizedObjectKey(rawKey: string, userId: string, isAdmin: boolean): { ok: boolean; cleanKey: string; error?: string } {
+  const cleanKey = stripR2Prefix(rawKey)
+  if (!cleanKey || cleanKey.includes('..') || cleanKey.includes('\\')) {
+    return { ok: false, cleanKey: '', error: 'Chemin de stockage invalide' }
+  }
+  const ownerPrefix = `creator/${userId}/`
+  const validCharsRe = new RegExp('^[A-Za-z0-9._/-]+$')
+  if (!validCharsRe.test(cleanKey)) {
+    return { ok: false, cleanKey: '', error: 'Caractères non autorisés dans le chemin' }
+  }
+  if (!isAdmin) {
+    if (!cleanKey.startsWith(ownerPrefix) || cleanKey.slice(ownerPrefix.length).includes('/')) {
+      return { ok: false, cleanKey: '', error: 'Chemin créateur non autorisé' }
+    }
+  } else if (!cleanKey.includes('/')) {
+    return { ok: false, cleanKey: '', error: 'Chemin administrateur non autorisé' }
+  }
+  return { ok: true, cleanKey }
+}
+
+function escapeXml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return json({ error: 'Méthode non autorisée' }, 405)
@@ -108,27 +149,113 @@ Deno.serve(async (req) => {
 
   const body = await req.json().catch(() => ({}))
   const { data: acc } = await db.from('accounts').select('country,role').eq('id', user.id).maybeSingle()
+  const isAdmin = acc?.role === 'admin'
 
   if (body.action === 'sign-r2-upload') {
-    const cleanKey = String(body.objectKey || '').replace(/^r2:/, '').replace(/^\/+/, '').trim()
-    if (!cleanKey || cleanKey.includes('..') || cleanKey.includes('\\')) {
-      return json({ error: 'Chemin de stockage invalide' }, 400)
-    }
-    const isAdmin = acc?.role === 'admin'
-    const ownerRe = new RegExp(`^creator/${user.id}/[A-Za-z0-9._-]+$`)
-    const adminRe = /^[A-Za-z0-9_-]+\/[A-Za-z0-9._/-]+$/
-    if (!isAdmin && !ownerRe.test(cleanKey)) {
-      return json({ error: 'Chemin créateur non autorisé' }, 403)
-    }
-    if (isAdmin && !adminRe.test(cleanKey)) {
-      return json({ error: 'Chemin administrateur non autorisé' }, 400)
-    }
+    const check = validateAuthorizedObjectKey(body.objectKey, user.id, isAdmin)
+    if (!check.ok) return json({ error: check.error }, isAdmin ? 400 : 403)
     const { data: r2Cfg } = await db.from('private_r2_config').select('account_id,bucket_name,access_key_id,secret_access_key').eq('id', 1).maybeSingle()
     if (!r2Cfg?.access_key_id || !r2Cfg?.secret_access_key) {
       return json({ error: 'Stockage vidéo non configuré' }, 503)
     }
-    const signedUrl = await signR2S3Url(r2Cfg, 'PUT', cleanKey, 7200)
-    return json({ signedUrl, storagePath: `r2:${cleanKey}`, provider: 'r2' })
+    const signedUrl = await signR2S3Url(r2Cfg, 'PUT', check.cleanKey, 7200)
+    return json({ signedUrl, storagePath: `r2:${check.cleanKey}`, provider: 'r2' })
+  }
+
+  if (body.action === 'r2-multipart') {
+    const check = validateAuthorizedObjectKey(body.objectKey, user.id, isAdmin)
+    if (!check.ok) return json({ error: check.error }, isAdmin ? 400 : 403)
+    const { data: r2Cfg } = await db.from('private_r2_config').select('account_id,bucket_name,access_key_id,secret_access_key').eq('id', 1).maybeSingle()
+    if (!r2Cfg?.access_key_id || !r2Cfg?.secret_access_key) {
+      return json({ error: 'Stockage vidéo non configuré' }, 503)
+    }
+
+    const subAction = String(body.subAction || '')
+
+    if (subAction === 'init') {
+      const totalParts = Math.max(1, Math.min(1000, Number(body.totalParts) || 1))
+      if (totalParts === 1) {
+        const signedUrl = await signR2S3Url(r2Cfg, 'PUT', check.cleanKey, 14400)
+        return json({
+          mode: 'single',
+          signedUrl,
+          partUrls: [signedUrl],
+          storagePath: `r2:${check.cleanKey}`,
+          provider: 'r2'
+        })
+      }
+
+      const initUrl = await signR2S3Url(r2Cfg, 'POST', check.cleanKey, 900, [['uploads', '']])
+      const initRes = await fetch(initUrl, { method: 'POST' })
+      const initXml = await initRes.text()
+      const m = initXml.match(new RegExp('<UploadId>([^<]+)</UploadId>'))
+      if (!initRes.ok || !m?.[1]) {
+        return json({ error: 'Impossible d’initialiser le transfert vidéo par blocs.' }, 502)
+      }
+      const uploadId = m[1].trim()
+      const partUrls: string[] = []
+      for (let p = 1; p <= totalParts; p++) {
+        partUrls.push(
+          await signR2S3Url(r2Cfg, 'PUT', check.cleanKey, 14400, [
+            ['partNumber', String(p)],
+            ['uploadId', uploadId]
+          ])
+        )
+      }
+      return json({
+        mode: 'multipart',
+        uploadId,
+        partUrls,
+        storagePath: `r2:${check.cleanKey}`,
+        provider: 'r2'
+      })
+    }
+
+    if (subAction === 'complete') {
+      const uploadId = String(body.uploadId || '').trim()
+      const rawParts = Array.isArray(body.parts) ? body.parts : []
+      if (!uploadId || !rawParts.length) {
+        return json({ error: 'Paramètres de finalisation manquants.' }, 400)
+      }
+      const sortedParts = rawParts
+        .map((p: { partNumber: number; etag: string }) => ({
+          partNumber: Number(p.partNumber),
+          etag: String(p.etag || '').trim()
+        }))
+        .filter((p: { partNumber: number; etag: string }) => Number.isInteger(p.partNumber) && p.partNumber > 0 && p.etag.length > 0)
+        .sort((a: { partNumber: number }, b: { partNumber: number }) => a.partNumber - b.partNumber)
+
+      const xmlParts = sortedParts
+        .map((p: { partNumber: number; etag: string }) => {
+          const cleanEtag = p.etag.startsWith('"') ? p.etag : `"${p.etag}"`
+          return `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(cleanEtag)}</ETag></Part>`
+        })
+        .join('')
+      const xmlBody = `<CompleteMultipartUpload>${xmlParts}</CompleteMultipartUpload>`
+
+      const compUrl = await signR2S3Url(r2Cfg, 'POST', check.cleanKey, 900, [['uploadId', uploadId]])
+      const compRes = await fetch(compUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/xml' },
+        body: xmlBody
+      })
+      const compXml = await compRes.text()
+      if (!compRes.ok || compXml.includes('<Error>')) {
+        return json({ error: 'Échec de l’assemblage final de la vidéo sur le serveur.' }, 502)
+      }
+      return json({ ok: true, storagePath: `r2:${check.cleanKey}` })
+    }
+
+    if (subAction === 'abort') {
+      const uploadId = String(body.uploadId || '').trim()
+      if (uploadId) {
+        const abortUrl = await signR2S3Url(r2Cfg, 'DELETE', check.cleanKey, 600, [['uploadId', uploadId]])
+        await fetch(abortUrl, { method: 'DELETE' }).catch(() => {})
+      }
+      return json({ ok: true })
+    }
+
+    return json({ error: 'Sous-action multipart inconnue.' }, 400)
   }
 
   const titleId = Number(body.titleId)
@@ -147,7 +274,7 @@ Deno.serve(async (req) => {
   }
 
   const { data: t } = await db.from('titles').select('id,status,creator_id,available_from,available_until,rental_price_xof,premiere_at').eq('id', titleId).maybeSingle()
-  const isPrivileged = acc?.role === 'admin' || (t?.creator_id && t.creator_id === user.id)
+  const isPrivileged = isAdmin || (t?.creator_id && t.creator_id === user.id)
   const today = new Date().toISOString().slice(0, 10)
   if (!t || (!isPrivileged && (t.status !== 'published' || (t.available_from && t.available_from > today) || (t.available_until && t.available_until < today))))
     return json({ error: 'Contenu indisponible' }, 404)
@@ -210,7 +337,7 @@ Deno.serve(async (req) => {
 
   let url = ''
   let r2Path = ''
-  if (asset?.hls_url && /^https:\/\//i.test(asset.hls_url)) {
+  if (asset?.hls_url && asset.hls_url.toLowerCase().startsWith('https://')) {
     url = asset.hls_url
   } else if (asset?.storage_path && asset.storage_path.startsWith('r2:') && !asset.storage_path.includes('..')) {
     r2Path = asset.storage_path

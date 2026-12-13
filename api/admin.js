@@ -24,6 +24,7 @@ import {
   searchCreativeCommonsCatalog,
   searchOnlineMetadata
 } from '../server/catalogImporter.js'
+import { handleTorrentSeedAction } from '../server/torrentSeedDownloader.js'
 
 const UUID_RE = /^[0-9a-f-]{36}$/i
 const VALID_ROLES = new Set(['user', 'moderator', 'admin'])
@@ -191,10 +192,15 @@ export default async function handler(req, res) {
 
   if (req.method !== 'POST') return sendJson(res, 405, { error: 'Méthode non autorisée.' })
   if (!assertCsrf(req, res)) return
-  if (!enforceRateLimit(req, res, 'admin_write', 180, 5 * 60_000, uid)) return
 
   let body
   try { body = await readJsonBody(req) } catch (e) { return safeError(res, e.status || 400, 'Requête invalide.', e) }
+
+  if (action.startsWith('torrent-')) {
+    return await handleTorrentSeedAction({ req, res, action, body, ctx, isAdmin: true })
+  }
+
+  if (!enforceRateLimit(req, res, 'admin_write', 180, 5 * 60_000, uid)) return
 
   if (action === 'platform-settings') {
     const patch = { id: 1, updated_at: new Date().toISOString() }

@@ -3310,18 +3310,33 @@ tbody tr:hover { background: rgba(242, 195, 52, 0.04); }
 .torrent-ep-list {
   display: grid;
   gap: 8px;
-  max-height: 280px;
+  max-height: 320px;
   overflow-y: auto;
 }
-.torrent-ep-row {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 10px;
+.torrent-ep-card {
   padding: 8px 10px;
   border-radius: 10px;
   background: var(--s);
   border: 1px solid var(--line);
+}
+.torrent-ep-row {
+  display: grid;
+  grid-template-columns: auto auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+}
+.seed-transfer-banner {
+  padding: 16px 18px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, rgba(242, 195, 52, 0.12) 0%, var(--s2) 100%);
+  border: 1px solid rgba(242, 195, 52, 0.45);
+}
+.err-pill {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(222, 19, 16, 0.16);
+  color: #F26D6A;
+  font-weight: 600;
 }
 .row-between {
   display: flex;

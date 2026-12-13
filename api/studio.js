@@ -20,6 +20,7 @@ import {
   parseTorrentBuffer,
   searchOnlineMetadata
 } from '../server/catalogImporter.js'
+import { handleTorrentSeedAction } from '../server/torrentSeedDownloader.js'
 
 export default async function handler(req, res) {
   const ctx = await getSessionContext(req, res)
@@ -94,6 +95,10 @@ export default async function handler(req, res) {
 
   let body
   try { body = await readJsonBody(req) } catch (e) { return safeError(res, e.status || 400, 'Requête invalide.', e) }
+
+  if (action.startsWith('torrent-')) {
+    return await handleTorrentSeedAction({ req, res, action, body, ctx, isAdmin: ctx.role === 'admin' })
+  }
 
   if (action === 'parse-torrent') {
     if (!enforceRateLimit(req, res, 'studio_torrent', 20, 10 * 60_000, uid)) return
