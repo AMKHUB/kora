@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { apiGet, apiPost } from './api'
 import {
-  checkPaymentStatus,
-  LIGDICASH_COUNTRIES,
+  confirmSaspayPaymentOtp,
+  createIntentIdempotencyKey,
   processPaymentCheckout,
-  requestLigdicashWalletOtp,
-  verifyPaymentTransaction
+  SASPAY_COUNTRIES,
+  verifySaspayPayment
 } from './billing'
 import { Item, useApp } from './store'
 import { BrandLogo, Card, Icon, Modal, Poster, ProfileAvatar, Select } from './ui'
@@ -29,6 +29,17 @@ export function shareTitleOnWhatsApp(item: Item): void {
 /* ============================================================================
    FEATURE 1 : LOCATION À LA SÉANCE (48 HEURES — TVOD & AVANT-PREMIÈRE)
    ============================================================================ */
+const PENDING_RENTAL_KEY = 'kora-pending-saspay-rental'
+
+type PendingRentalState = {
+  titleId: number
+  txId: string
+  paymentId?: string
+  sessionId?: string
+  checkoutUrl?: string
+  postOtpConfirm?: boolean
+}
+
 export function RentalCheckoutModal({
   item,
   open,
@@ -40,58 +51,89 @@ export function RentalCheckoutModal({
 }) {
   const { billingSimulation, addRentalLocal, toast, requireAuth } = useApp()
   const price = item.rentalPriceXof && item.rentalPriceXof > 0 ? item.rentalPriceXof : 500
-  const [flowMode, setFlowMode] = useState<'redirect' | 'direct'>('redirect')
+  const [flowMode, setFlowMode] = useState<'softpay' | 'hosted'>('softpay')
   const [countryIso, setCountryIso] = useState('ML')
   const [networkCode, setNetworkCode] = useState('orange_ml')
   const [payInput, setPayInput] = useState('')
   const [otpCode, setOtpCode] = useState('')
-  const [walletOtpSent, setWalletOtpSent] = useState(false)
-  const [pendingTxId, setPendingTxId] = useState('')
-  const [paymentUrl, setPaymentUrl] = useState('')
+  const [postOtpCode, setPostOtpCode] = useState('')
+  const [forcePreOtp, setForcePreOtp] = useState(false)
+  const [serverOtpHint, setServerOtpHint] = useState('')
+  const intentKeyRef = useRef<string>(createIntentIdempotencyKey('rent'))
+  const [pendingRental, setPendingRental] = useState<PendingRentalState | null>(() => {
+    try {
+      const raw = sessionStorage.getItem(PENDING_RENTAL_KEY)
+      const parsed = raw ? JSON.parse(raw) : null
+      return parsed && parsed.titleId === item.id ? parsed : null
+    } catch {
+      return null
+    }
+  })
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const [info, setInfo] = useState('')
 
-  const activeCountry = LIGDICASH_COUNTRIES.find(c => c.iso === countryIso) || LIGDICASH_COUNTRIES[0]
-  const activeNet = activeCountry.networks.find(n => n.code === networkCode) || activeCountry.networks[0]
-  const isWalletNet = flowMode === 'direct' && Boolean(activeNet?.isWallet)
-  const needsPreOtp = flowMode === 'direct' && Boolean(activeNet?.otpPreRequired)
+  const activeCountry = SASPAY_COUNTRIES.find(c => c.iso === countryIso) || SASPAY_COUNTRIES[0]
+  const isCardNet = networkCode === 'card'
+  const activeNet = isCardNet
+    ? { code: 'card', label: 'Carte bancaire (Visa / Mastercard)', provider: 'Carte bancaire' }
+    : (activeCountry.networks.find(n => n.code === networkCode) || activeCountry.networks[0])
+  const needsPreOtp = flowMode === 'softpay' && !isCardNet && (Boolean(activeNet && 'otpPreRequired' in activeNet && activeNet.otpPreRequired) || forcePreOtp)
+
+  const savePendingRental = (next: PendingRentalState | null) => {
+    setPendingRental(next)
+    try {
+      if (next) sessionStorage.setItem(PENDING_RENTAL_KEY, JSON.stringify(next))
+      else sessionStorage.removeItem(PENDING_RENTAL_KEY)
+    } catch { /* ignoré */ }
+  }
 
   useEffect(() => {
-    const hashQuery = window.location.hash.includes('?') ? window.location.hash.split('?')[1] : ''
-    const params = new URLSearchParams(hashQuery)
-    const txId = params.get('txId') || ''
-    if (!txId || !txId.startsWith('KORARENT')) return
+    if (!pendingRental || pendingRental.titleId !== item.id) return
+    let active = true
     ;(async () => {
-      const ver = await checkPaymentStatus(txId)
+      const ver = await verifySaspayPayment({
+        paymentId: pendingRental.paymentId,
+        sessionId: pendingRental.sessionId,
+        txId: pendingRental.txId
+      })
+      if (!active) return
       if (ver.ok && ver.status === 'SUCCESS' && ver.delivered) {
         addRentalLocal(item.id)
+        savePendingRental(null)
         toast(`« ${item.title} » est débloqué pendant 48 heures !`, 'ok')
       }
     })()
+    return () => { active = false }
   }, [item.id])
 
   const submitRental = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!requireAuth('louer ce titre')) return
     setBusy(true); setErr(''); setInfo('')
-    const flow = flowMode === 'redirect' ? 'redirect' : isWalletNet ? 'wallet' : 'straight'
     const res = await processPaymentCheckout({
       purchaseKind: 'rental',
       targetTitleId: item.id,
       provider: activeNet?.provider || 'Mobile Money',
-      customerRef: flow === 'redirect' ? '' : payInput.trim(),
+      customerRef: flowMode === 'hosted' ? '' : payInput.trim(),
       countryIso,
-      networkCode: flow === 'redirect' ? 'redirect' : networkCode,
-      otp: (needsPreOtp || isWalletNet) ? otpCode.trim() : '',
-      flow
+      networkCode: flowMode === 'hosted' ? 'hosted' : networkCode,
+      otp: needsPreOtp ? otpCode.trim() : undefined,
+      flow: flowMode,
+      idempotencyKey: intentKeyRef.current
     }, billingSimulation)
     setBusy(false)
 
     if (!res.ok) {
+      if (res.otpRequired) {
+        setForcePreOtp(true)
+        if (res.otpInstructions) setServerOtpHint(res.otpInstructions)
+      }
       setErr(res.error)
       return
     }
+
+    intentKeyRef.current = createIntentIdempotencyKey('rent')
 
     if (res.simulated || res.status === 'SUCCESS') {
       addRentalLocal(item.id, res.expiresAt)
@@ -100,55 +142,92 @@ export function RentalCheckoutModal({
       return
     }
 
-    setPendingTxId(res.txId)
-    setPaymentUrl(res.paymentUrl || '')
-    if (res.paymentUrl) {
-      window.location.assign(res.paymentUrl)
+    const url = res.checkoutUrl || res.paymentUrl || ''
+    const nextState: PendingRentalState = {
+      titleId: item.id,
+      txId: res.txId,
+      paymentId: res.paymentId,
+      sessionId: res.sessionId,
+      checkoutUrl: url,
+      postOtpConfirm: Boolean(res.postOtpConfirm)
+    }
+    savePendingRental(nextState)
+
+    if (res.requiresRedirect && url) {
+      window.location.assign(url)
+      return
+    }
+    if (res.postOtpConfirm) {
+      setInfo('Saisissez le code reçu par SMS pour valider votre location.')
       return
     }
     setInfo('Confirmez sur votre téléphone puis cliquez sur « Vérifier ma location ».')
   }
 
+  const confirmRentalPostOtp = async () => {
+    if (!pendingRental?.paymentId || !postOtpCode.trim()) return
+    setBusy(true); setErr(''); setInfo('Validation du code…')
+    const ver = await confirmSaspayPaymentOtp(pendingRental.paymentId, postOtpCode.trim())
+    setBusy(false)
+    if (!ver.ok) {
+      setInfo('')
+      setErr(ver.error || 'Code invalide.')
+      return
+    }
+    if (ver.status === 'SUCCESS' && ver.delivered) {
+      addRentalLocal(item.id)
+      savePendingRental(null)
+      setPostOtpCode('')
+      toast(`« ${item.title} » est débloqué pendant 48 heures !`, 'ok')
+      onClose()
+      return
+    }
+    setInfo('Code transmis. Cliquez sur « Vérifier ma location ».')
+  }
+
   const verifyRentalNow = async () => {
-    if (!pendingTxId) return
+    if (!pendingRental) return
     setBusy(true); setErr(''); setInfo('Vérification en cours…')
-    const ver = await verifyPaymentTransaction(pendingTxId)
+    const ver = await verifySaspayPayment({
+      paymentId: pendingRental.paymentId,
+      sessionId: pendingRental.sessionId,
+      txId: pendingRental.txId
+    })
     setBusy(false)
     if (ver.ok && ver.status === 'SUCCESS' && ver.delivered) {
       addRentalLocal(item.id)
       toast(`« ${item.title} » est débloqué pendant 48 heures !`, 'ok')
-      setPendingTxId('')
+      savePendingRental(null)
       onClose()
       return
     }
-    if (ver.status === 'FAILED') {
+    if (ver.status === 'FAILED' || ver.status === 'CANCELLED' || ver.status === 'EXPIRED') {
       setInfo('')
-      setErr('Le paiement n’a pas abouti. Vous pouvez réessayer.')
+      setErr('Le paiement n’a pas abouti. Vous pouvez choisir un autre moyen.')
       return
     }
     setInfo('Toujours en attente de validation sur votre téléphone.')
   }
 
-  const sendOtp = async () => {
-    if (!payInput.trim()) { setErr('Saisissez votre numéro Mobile Money.'); return }
-    setBusy(true); setErr('')
-    const r = await requestLigdicashWalletOtp({
-      purchaseKind: 'rental',
-      targetTitleId: item.id,
-      customerRef: payInput.trim(),
-      countryIso
-    })
-    setBusy(false)
-    if (!r.ok) { setErr(r.error || 'Envoi impossible.'); return }
-    setWalletOtpSent(true)
-    setInfo(r.message || 'Code envoyé.')
-  }
-
   return (
     <Modal open={open} onClose={onClose} title={`Louer « ${item.title} » (48 h)`} maxWidth={520}>
-      {pendingTxId ? (
+      {pendingRental ? (
         <div className="form">
-          <p className="mu">Référence : <strong>{pendingTxId}</strong></p>
+          <p className="mu">Référence : <strong>{pendingRental.txId}</strong></p>
+          {pendingRental.postOtpConfirm && pendingRental.paymentId && (
+            <div className="gift-redeem-row">
+              <input
+                className="field"
+                inputMode="numeric"
+                placeholder="Code OTP reçu"
+                value={postOtpCode}
+                onChange={e => setPostOtpCode(e.target.value)}
+              />
+              <button type="button" className="btn p" disabled={busy || !postOtpCode.trim()} onClick={confirmRentalPostOtp}>
+                Valider
+              </button>
+            </div>
+          )}
           {info && <p className="status-box">{info}</p>}
           {err && <p className="err-msg">{err}</p>}
           <div className="btns">
@@ -156,8 +235,8 @@ export function RentalCheckoutModal({
               <Icon n="check" s={18} />
               {busy ? 'Vérification…' : 'Vérifier ma location'}
             </button>
-            {paymentUrl && <a className="btn" href={paymentUrl}>Page de paiement</a>}
-            <button type="button" className="btn" onClick={() => setPendingTxId('')}>Autre moyen</button>
+            {pendingRental.checkoutUrl && <a className="btn" href={pendingRental.checkoutUrl}>Page de paiement</a>}
+            <button type="button" className="btn" onClick={() => { savePendingRental(null); setErr(''); setInfo('') }}>Autre moyen</button>
           </div>
         </div>
       ) : (
@@ -173,45 +252,55 @@ export function RentalCheckoutModal({
           {!billingSimulation && (
             <>
               <div className="chips" role="radiogroup">
-                <button type="button" className={'chip' + (flowMode === 'redirect' ? ' on' : '')} onClick={() => setFlowMode('redirect')}>
-                  Page de paiement sécurisée
+                <button type="button" className={'chip' + (flowMode === 'softpay' ? ' on' : '')} onClick={() => setFlowMode('softpay')}>
+                  Mobile Money / Carte direct
                 </button>
-                <button type="button" className={'chip' + (flowMode === 'direct' ? ' on' : '')} onClick={() => setFlowMode('direct')}>
-                  Mobile Money direct
+                <button type="button" className={'chip' + (flowMode === 'hosted' ? ' on' : '')} onClick={() => setFlowMode('hosted')}>
+                  Page de paiement SasPay
                 </button>
               </div>
 
-              {flowMode === 'direct' && (
+              {flowMode === 'softpay' && (
                 <>
                   <div className="inline">
                     <label>Pays
                       <Select value={countryIso} onChange={e => {
                         const iso = e.target.value
                         setCountryIso(iso)
-                        const c = LIGDICASH_COUNTRIES.find(x => x.iso === iso)
-                        if (c?.networks[0]) setNetworkCode(c.networks[0].code)
+                        intentKeyRef.current = createIntentIdempotencyKey('rent')
+                        const c = SASPAY_COUNTRIES.find(x => x.iso === iso)
+                        if (c?.networks[0] && networkCode !== 'card') setNetworkCode(c.networks[0].code)
                       }}>
-                        {LIGDICASH_COUNTRIES.map(c => <option key={c.iso} value={c.iso}>{c.name} ({c.dialCode})</option>)}
+                        {SASPAY_COUNTRIES.map(c => <option key={c.iso} value={c.iso}>{c.name} ({c.dialCode})</option>)}
                       </Select>
                     </label>
-                    <label>Opérateur
-                      <Select value={networkCode} onChange={e => setNetworkCode(e.target.value)}>
+                    <label>Moyen de paiement
+                      <Select value={networkCode} onChange={e => {
+                        setNetworkCode(e.target.value)
+                        intentKeyRef.current = createIntentIdempotencyKey('rent')
+                        setForcePreOtp(false)
+                        setServerOtpHint('')
+                      }}>
                         {activeCountry.networks.map(n => <option key={n.code} value={n.code}>{n.label}</option>)}
+                        <option value="card">Carte bancaire (Visa / Mastercard)</option>
                       </Select>
                     </label>
                   </div>
-                  <label>Numéro Mobile Money
-                    <input className="field" required inputMode="tel" placeholder={`${activeCountry.dialCode} 76 00 00 00`} value={payInput} onChange={e => setPayInput(e.target.value)} />
-                  </label>
-                  {isWalletNet && (
-                    <button type="button" className="btn" disabled={busy || !payInput.trim()} onClick={sendOtp}>
-                      {walletOtpSent ? 'Renvoyer le code OTP' : 'Recevoir mon code OTP'}
-                    </button>
-                  )}
-                  {(needsPreOtp || isWalletNet) && (
-                    <label>Code OTP
-                      <input className="field" required inputMode="numeric" value={otpCode} onChange={e => setOtpCode(e.target.value)} placeholder="123456" />
-                    </label>
+                  {!isCardNet && (
+                    <>
+                      <label>Numéro Mobile Money
+                        <input className="field" required inputMode="tel" placeholder={`${activeCountry.dialCode} 76 00 00 00`} value={payInput} onChange={e => setPayInput(e.target.value)} />
+                      </label>
+                      {needsPreOtp && (
+                        <label>
+                          Code de validation
+                          {(serverOtpHint || ('otpInstructions' in activeNet && activeNet.otpInstructions)) && (
+                            <small className="mu">{serverOtpHint || ('otpInstructions' in activeNet ? activeNet.otpInstructions : '')}</small>
+                          )}
+                          <input className="field" required inputMode="numeric" value={otpCode} onChange={e => setOtpCode(e.target.value)} placeholder="123456" />
+                        </label>
+                      )}
+                    </>
                   )}
                 </>
               )}
@@ -247,6 +336,20 @@ const GIFT_OFFERS = [
   { id: 'family', billing: 'month' as const, label: '1 mois Famille & Cinéma (4 écrans)', days: 30, priceXof: 4500 }
 ]
 
+const PENDING_GIFT_KEY = 'kora-pending-saspay-gift'
+
+type PendingGiftState = {
+  txId: string
+  sessionId?: string
+  paymentId?: string
+  giftCode: string
+  planId: string
+  days: number
+  priceXof: number
+  recipientNote?: string
+  checkoutUrl?: string
+}
+
 export function GiftAndReferralSection() {
   const {
     st,
@@ -267,6 +370,14 @@ export function GiftAndReferralSection() {
   const [recipientNote, setRecipientNote] = useState('')
   const [giftBusy, setGiftBusy] = useState(false)
   const [createdCode, setCreatedCode] = useState('')
+  const [pendingGift, setPendingGift] = useState<PendingGiftState | null>(() => {
+    try {
+      const raw = sessionStorage.getItem(PENDING_GIFT_KEY)
+      return raw ? JSON.parse(raw) : null
+    } catch {
+      return null
+    }
+  })
 
   const [friendCode, setFriendCode] = useState('')
   const [refBusy, setRefBusy] = useState(false)
@@ -275,6 +386,48 @@ export function GiftAndReferralSection() {
 
   const selectedGift = GIFT_OFFERS[giftOfferIdx] || GIFT_OFFERS[1]
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://kora-five-xi.vercel.app'
+
+  const savePendingGift = (next: PendingGiftState | null) => {
+    setPendingGift(next)
+    try {
+      if (next) sessionStorage.setItem(PENDING_GIFT_KEY, JSON.stringify(next))
+      else sessionStorage.removeItem(PENDING_GIFT_KEY)
+    } catch { /* ignoré */ }
+  }
+
+  const verifyPendingGift = async (g: PendingGiftState) => {
+    setGiftBusy(true)
+    const ver = await verifySaspayPayment({
+      paymentId: g.paymentId,
+      sessionId: g.sessionId,
+      txId: g.txId
+    })
+    setGiftBusy(false)
+    if (ver.ok && ver.status === 'SUCCESS' && ver.delivered) {
+      const finalCode = ver.giftCode || g.giftCode
+      setCreatedCode(finalCode)
+      if (g.recipientNote) setRecipientNote(g.recipientNote)
+      addGiftCodeLocal({
+        code: finalCode,
+        planId: g.planId,
+        durationDays: g.days,
+        amountXof: g.priceXof,
+        recipientNote: g.recipientNote || undefined,
+        status: 'active',
+        createdAt: new Date().toISOString()
+      })
+      savePendingGift(null)
+      toast(`Carte cadeau ${finalCode} prête à partager !`, 'ok')
+    } else if (ver.status === 'FAILED' || ver.status === 'CANCELLED' || ver.status === 'EXPIRED') {
+      savePendingGift(null)
+      toast('Le paiement de la carte cadeau n’a pas abouti.', 'err')
+    }
+  }
+
+  useEffect(() => {
+    if (!pendingGift) return
+    verifyPendingGift(pendingGift)
+  }, [])
 
   const onRedeem = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -295,7 +448,7 @@ export function GiftAndReferralSection() {
       planId: selectedGift.id as any,
       billing: selectedGift.billing,
       recipientNote: recipientNote.trim(),
-      flow: 'redirect'
+      flow: 'hosted'
     }, billingSimulation)
     setGiftBusy(false)
 
@@ -303,8 +456,20 @@ export function GiftAndReferralSection() {
       toast(res.error, 'err')
       return
     }
-    if (res.paymentUrl && !res.simulated) {
-      window.location.assign(res.paymentUrl)
+    const targetUrl = res.checkoutUrl || res.paymentUrl || ''
+    if (targetUrl && !res.simulated) {
+      savePendingGift({
+        txId: res.txId,
+        sessionId: res.sessionId,
+        paymentId: res.paymentId,
+        giftCode: res.giftCode || '',
+        planId: selectedGift.id,
+        days: selectedGift.days,
+        priceXof: selectedGift.priceXof,
+        recipientNote: recipientNote.trim() || undefined,
+        checkoutUrl: targetUrl
+      })
+      window.location.assign(targetUrl)
       return
     }
     if (res.giftCode) {
@@ -407,6 +572,23 @@ export function GiftAndReferralSection() {
           </div>
         </form>
 
+        {pendingGift && !createdCode && (
+          <div className="gift-ready-box">
+            <div>
+              <small className="mu">Carte cadeau en attente de confirmation</small>
+              <strong>Réf. {pendingGift.txId}</strong>
+            </div>
+            <div className="btns flush">
+              <button type="button" className="btn p" disabled={giftBusy} onClick={() => verifyPendingGift(pendingGift)}>
+                {giftBusy ? 'Vérification…' : 'Vérifier ma carte cadeau'}
+              </button>
+              <button type="button" className="btn" disabled={giftBusy} onClick={() => savePendingGift(null)}>
+                Fermer
+              </button>
+            </div>
+          </div>
+        )}
+
         {createdCode && (
           <div className="gift-ready-box">
             <div>
@@ -426,8 +608,8 @@ export function GiftAndReferralSection() {
             {st.giftCodes.slice(0, 5).map(g => (
               <div key={g.code} className="gift-hist-row">
                 <code>{g.code}</code>
-                <span className={g.status === 'redeemed' ? 'pill-spec' : 'pill-ok'}>
-                  {g.status === 'redeemed' ? 'Utilisé' : 'Prêt à offrir'}
+                <span className={g.status === 'redeemed' || (g.status as string) === 'pending_payment' ? 'pill-spec' : 'pill-ok'}>
+                  {g.status === 'redeemed' ? 'Utilisé' : (g.status as string) === 'pending_payment' ? 'En attente' : 'Prêt à offrir'}
                 </span>
                 {g.status === 'active' && (
                   <button type="button" className="lnk small-lnk" onClick={() => sendGiftWhatsApp(g.code, g.recipientNote)}>

@@ -272,11 +272,11 @@ function Stats() {
           <div className="control-card">
             <div className="control-top">
               <div>
-                <strong>Service de Paiement Mobile Money (LigdiCash)</strong>
+                <strong>Service de Paiement Mobile Money & Cartes (SasPay)</strong>
                 <p className="mu">
                   {paymentStatus.configured
-                    ? 'Connecté et prêt pour les encaissements Mobile Money, confirmations automatiques et retraits créateurs.'
-                    : 'Prêt pour l’encaissement Mobile Money (Orange Money, Moov Africa, MTN MoMo, Airtel, LigdiCash) et les retraits créateurs.'}
+                    ? 'Connecté en direct pour les paiements Mobile Money, Wave, Cartes bancaires, webhooks signés et retraits créateurs.'
+                    : 'Prêt pour l’encaissement Mobile Money, Wave, Cartes bancaires et les retraits créateurs via SasPay.'}
                 </p>
               </div>
               <span className={paymentStatus.configured ? 'pill-ok' : 'pill-spec'}>
@@ -290,14 +290,14 @@ function Stats() {
                 className="btn"
                 disabled={ctrlBusy}
                 onClick={async () => {
-                  setCtrlBusy(true); setPaymentTestMsg('Vérification du service de paiement…')
-                  const cfgRes = await apiGet<{ configured?: boolean; catalog?: Record<string, any> }>('/api/checkout?action=config')
+                  setCtrlBusy(true); setPaymentTestMsg('Vérification du service de paiement SasPay…')
+                  const cfgRes = await apiGet<{ configured?: boolean; mode?: string; catalog?: Record<string, any> }>('/api/checkout?action=config')
                   setCtrlBusy(false)
                   const count = cfgRes.data?.catalog ? Object.keys(cfgRes.data.catalog).length : 0
                   if (cfgRes.ok && cfgRes.data?.configured) {
-                    setPaymentTestMsg(`Service LigdiCash opérationnel : ${count} pays couverts en Afrique de l’Ouest et Centrale.`)
+                    setPaymentTestMsg(`Service SasPay opérationnel (${cfgRes.data.mode === 'test' ? 'Sandbox' : 'Production'}) : ${count} pays couverts + Carte bancaire.`)
                   } else if (cfgRes.ok) {
-                    setPaymentTestMsg(`Passerelle prête (${count} pays couverts) · en attente des identifiants marchands LigdiCash.`)
+                    setPaymentTestMsg(`Passerelle SasPay prête (${count} pays couverts) · en attente des identifiants marchands.`)
                   } else {
                     setPaymentTestMsg('Service de paiement momentanément indisponible.')
                   }
@@ -2042,16 +2042,16 @@ function FinanceDashboard() {
 
   useEffect(() => { loadFinance() }, [])
 
-  const verifyPayout = async (txId: string) => {
-    if (!txId) return
-    setVerifyingTx(txId)
-    const r = await apiGet<{ status?: string; error?: string }>(`/api/checkout?action=payout-verify&txId=${encodeURIComponent(txId)}`)
+  const verifyPayout = async (payoutId: string) => {
+    if (!payoutId) return
+    setVerifyingTx(payoutId)
+    const r = await apiPost<{ status?: string; error?: string }>('/api/checkout?action=payout-verify', { payoutId })
     setVerifyingTx('')
     if (!r.ok) {
       toast(r.data?.error || 'Vérification indisponible pour ce virement.', 'err')
       return
     }
-    toast(`Statut du virement ${txId} : ${r.data?.status || 'Vérifié'}`, 'ok')
+    toast(`Statut du virement ${payoutId} : ${r.data?.status || 'Vérifié'}`, 'ok')
     loadFinance()
   }
 
@@ -2096,30 +2096,36 @@ function FinanceDashboard() {
         <Table
           head={['Créateur / Chaîne', 'Montant', 'Destinataire', 'Opérateur', 'Statut', 'Date', 'Action']}
           empty="Aucune demande de retrait créateur enregistrée pour le moment."
-          rows={recentPayouts.map(w => [
-            <strong key={`c-${w.id}`}>{w.creator_name || 'Créateur'}</strong>,
-            `${num(w.amount)} ${w.currency || 'FCFA'}`,
-            `${w.recipient_phone || '—'} (${w.country || 'ML'})`,
-            w.operator_name || w.payout_mode || 'Mobile Money',
-            <span
-              key={`st-${w.id}`}
-              className={String(w.status).toLowerCase() === 'completed' ? 'pill-ok' : 'pill-spec'}
-            >
-              {String(w.status).toLowerCase() === 'completed' ? 'Versé' : String(w.status).toLowerCase() === 'failed' ? 'Échec' : 'En cours'}
-            </span>,
-            w.created_at ? new Date(w.created_at).toLocaleDateString('fr-FR') : '—',
-            w.tx_id && String(w.status).toLowerCase() === 'pending' ? (
-              <button
-                key={`v-${w.id}`}
-                type="button"
-                className="btn"
-                disabled={verifyingTx === w.tx_id}
-                onClick={() => verifyPayout(w.tx_id)}
+          rows={recentPayouts.map(w => {
+            const st = String(w.status || '').toUpperCase()
+            const isPaid = st === 'SUCCESS' || st === 'COMPLETED' || st === 'APPROVED'
+            const isFailed = st === 'FAILED' || st === 'CANCELLED'
+            const refId = w.payout_id || w.tx_id || ''
+            return [
+              <strong key={`c-${w.id}`}>{w.creator_name || 'Créateur'}</strong>,
+              `${num(w.amount)} ${w.currency || 'FCFA'}`,
+              `${w.recipient_phone || '—'} (${w.country || 'ML'})`,
+              w.operator_name || w.payout_mode || 'Mobile Money',
+              <span
+                key={`st-${w.id}`}
+                className={isPaid ? 'pill-ok' : isFailed ? 'pill-accent' : 'pill-spec'}
               >
-                {verifyingTx === w.tx_id ? 'Vérif…' : 'Vérifier'}
-              </button>
-            ) : '—'
-          ])}
+                {isPaid ? 'Versé' : isFailed ? 'Échec' : 'En cours'}
+              </span>,
+              w.created_at ? new Date(w.created_at).toLocaleDateString('fr-FR') : '—',
+              refId && !isPaid && !isFailed ? (
+                <button
+                  key={`v-${w.id}`}
+                  type="button"
+                  className="btn"
+                  disabled={verifyingTx === refId}
+                  onClick={() => verifyPayout(refId)}
+                >
+                  {verifyingTx === refId ? 'Vérif…' : 'Vérifier'}
+                </button>
+              ) : '—'
+            ]
+          })}
         />
       </section>
 

@@ -1,41 +1,68 @@
-// Client interne pour la facturation LigdiCash (piloté exclusivement côté serveur par /api/checkout).
-// Aucune clé API ni jeton LigdiCash dans le front-end.
+// Client interne pour la facturation SasPay (piloté exclusivement côté serveur par /api/checkout).
+// Aucune clé API SasPay ni secret webhook dans le front-end.
 
 import { apiGet, apiPost } from './api'
 
 export type BillingMode = 'simulation' | 'live'
 
-export type PaymentValidationMode = 'otp_ussd' | 'ussd_push' | 'ussd_guided' | 'wallet_otp'
-
-export type PaymentNetworkOption = {
+export type SaspayNetworkOption = {
   code: string
   label: string
   provider: string
-  validationMode: PaymentValidationMode
   otpPreRequired?: boolean
   otpInstructions?: string
-  isWallet?: boolean
+  postOtpConfirm?: boolean
   hint?: string
 }
 
-export type PaymentCountryOption = {
+export type SaspayCountryOption = {
   iso: string
   name: string
   currency: string
   dialCode: string
-  networks: PaymentNetworkOption[]
+  networks: SaspayNetworkOption[]
 }
 
-export const LIGDICASH_COUNTRIES: PaymentCountryOption[] = [
+export const SASPAY_COUNTRIES: SaspayCountryOption[] = [
   {
     iso: 'ML',
     name: 'Mali',
     currency: 'XOF',
     dialCode: '+223',
     networks: [
-      { code: 'orange_ml', label: 'Orange Money Mali', provider: 'Orange Money', validationMode: 'ussd_push', hint: 'Validez la transaction sur votre téléphone après envoi.' },
-      { code: 'moov_ml', label: 'Moov Africa Mali', provider: 'Moov Money', validationMode: 'ussd_push', hint: 'Validez la transaction sur votre téléphone après envoi.' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true, hint: 'Un code de confirmation sera envoyé dans votre application.' }
+      { code: 'orange_ml', label: 'Orange Money Mali', provider: 'Orange Money', hint: 'Confirmez la demande de paiement reçue sur votre téléphone.' },
+      { code: 'moov_ml', label: 'Moov Money Mali', provider: 'Moov Money', hint: 'Confirmez la demande de paiement reçue sur votre téléphone.' },
+      { code: 'mobi_cash_ml', label: 'Mobi Cash Mali', provider: 'Mobi Cash' }
+    ]
+  },
+  {
+    iso: 'SN',
+    name: 'Sénégal',
+    currency: 'XOF',
+    dialCode: '+221',
+    networks: [
+      { code: 'wave_sn', label: 'Wave Sénégal', provider: 'Wave' },
+      { code: 'orange_sn', label: 'Orange Money Sénégal', provider: 'Orange Money' },
+      { code: 'freemoney_sn', label: 'Free Money Sénégal', provider: 'Free Money' },
+      { code: 'wizall_sn', label: 'Wizall Sénégal', provider: 'Wizall', postOtpConfirm: true, hint: 'Un code de confirmation vous sera demandé juste après l’envoi.' }
+    ]
+  },
+  {
+    iso: 'CI',
+    name: 'Côte d’Ivoire',
+    currency: 'XOF',
+    dialCode: '+225',
+    networks: [
+      { code: 'wave_ci', label: 'Wave Côte d’Ivoire', provider: 'Wave' },
+      {
+        code: 'orange_ci',
+        label: 'Orange Money CI',
+        provider: 'Orange Money',
+        otpPreRequired: true,
+        otpInstructions: 'Composez #144*82# sur votre téléphone pour obtenir votre code de validation avant de confirmer.'
+      },
+      { code: 'mtn_ci', label: 'MTN MoMo CI', provider: 'MTN MoMo' },
+      { code: 'moov_ci', label: 'Moov Money CI', provider: 'Moov Money' }
     ]
   },
   {
@@ -48,59 +75,10 @@ export const LIGDICASH_COUNTRIES: PaymentCountryOption[] = [
         code: 'orange_bf',
         label: 'Orange Money Burkina',
         provider: 'Orange Money',
-        validationMode: 'otp_ussd',
         otpPreRequired: true,
-        otpInstructions: 'Composez *144*4*6# sur votre téléphone pour obtenir votre code OTP avant de valider.'
+        otpInstructions: 'Générez votre code de validation Orange Money par USSD sur votre téléphone avant de confirmer.'
       },
-      {
-        code: 'moov_bf',
-        label: 'Moov Africa Burkina',
-        provider: 'Moov Money',
-        validationMode: 'ussd_push',
-        hint: 'Vous recevrez un écran USSD Push (ou un SMS guidé) pour valider avec votre code PIN.'
-      },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
-    ]
-  },
-  {
-    iso: 'CI',
-    name: 'Côte d’Ivoire',
-    currency: 'XOF',
-    dialCode: '+225',
-    networks: [
-      {
-        code: 'orange_ci',
-        label: 'Orange Money CI',
-        provider: 'Orange Money',
-        validationMode: 'otp_ussd',
-        otpPreRequired: true,
-        otpInstructions: 'Composez #144*82# sur votre téléphone pour obtenir votre code OTP avant de valider.'
-      },
-      { code: 'moov_ci', label: 'Moov Africa CI', provider: 'Moov Money', validationMode: 'ussd_push' },
-      { code: 'mtn_ci', label: 'MTN MoMo CI', provider: 'MTN MoMo', validationMode: 'ussd_push' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
-    ]
-  },
-  {
-    iso: 'SN',
-    name: 'Sénégal',
-    currency: 'XOF',
-    dialCode: '+221',
-    networks: [
-      { code: 'orange_sn', label: 'Orange Money Sénégal', provider: 'Orange Money', validationMode: 'ussd_push' },
-      { code: 'free_sn', label: 'Yas / Free Money Sénégal', provider: 'Free Money', validationMode: 'ussd_push' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
-    ]
-  },
-  {
-    iso: 'NE',
-    name: 'Niger',
-    currency: 'XOF',
-    dialCode: '+227',
-    networks: [
-      { code: 'airtel_ne', label: 'Airtel Money Niger', provider: 'Airtel Money', validationMode: 'ussd_push' },
-      { code: 'moov_ne', label: 'Moov Africa Niger', provider: 'Moov Money', validationMode: 'ussd_push' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
+      { code: 'moov_bf', label: 'Moov Money Burkina', provider: 'Moov Money' }
     ]
   },
   {
@@ -109,9 +87,9 @@ export const LIGDICASH_COUNTRIES: PaymentCountryOption[] = [
     currency: 'XOF',
     dialCode: '+229',
     networks: [
-      { code: 'mtn_bj', label: 'MTN MoMo Bénin', provider: 'MTN MoMo', validationMode: 'ussd_push' },
-      { code: 'moov_bj', label: 'Moov Africa Bénin', provider: 'Moov Money', validationMode: 'ussd_push' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
+      { code: 'mtn_bj', label: 'MTN MoMo Bénin', provider: 'MTN MoMo' },
+      { code: 'moov_bj', label: 'Moov Money Bénin', provider: 'Moov Money' },
+      { code: 'celtiis_bj', label: 'Celtiis Cash Bénin', provider: 'Celtiis' }
     ]
   },
   {
@@ -120,37 +98,41 @@ export const LIGDICASH_COUNTRIES: PaymentCountryOption[] = [
     currency: 'XOF',
     dialCode: '+228',
     networks: [
-      { code: 'moov_tg', label: 'Moov Africa Togo', provider: 'Moov Money', validationMode: 'ussd_push' },
-      { code: 'togocel_tg', label: 'Mixx by Yas / TMoney', provider: 'TMoney', validationMode: 'ussd_push' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
+      { code: 'moov_tg', label: 'Moov Money Togo', provider: 'Moov Money' },
+      { code: 'togocel', label: 'Togocel Money', provider: 'Togocel' }
+    ]
+  },
+  {
+    iso: 'NE',
+    name: 'Niger',
+    currency: 'XOF',
+    dialCode: '+227',
+    networks: [
+      { code: 'airtel_ne', label: 'Airtel Money Niger', provider: 'Airtel Money' }
+    ]
+  },
+  {
+    iso: 'CM',
+    name: 'Cameroun',
+    currency: 'XAF',
+    dialCode: '+237',
+    networks: [
+      { code: 'mtn_cm', label: 'MTN MoMo Cameroun', provider: 'MTN MoMo' },
+      { code: 'orange_cm', label: 'Orange Money Cameroun', provider: 'Orange Money' }
     ]
   },
   {
     iso: 'GN',
-    name: 'Guinée Conakry',
+    name: 'Guinée',
     currency: 'GNF',
     dialCode: '+224',
     networks: [
-      { code: 'orange_gn', label: 'Orange Money Guinée', provider: 'Orange Money', validationMode: 'ussd_push' },
-      { code: 'mtn_gn', label: 'MTN MoMo Guinée', provider: 'MTN MoMo', validationMode: 'ussd_push' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
-    ]
-  },
-  {
-    iso: 'CD',
-    name: 'RD Congo',
-    currency: 'CDF',
-    dialCode: '+243',
-    networks: [
-      { code: 'orange_cd', label: 'Orange Money RDC', provider: 'Orange Money', validationMode: 'ussd_push' },
-      { code: 'airtel_cd', label: 'Airtel Money RDC', provider: 'Airtel Money', validationMode: 'ussd_push' },
-      { code: 'mpesa_cd', label: 'Vodacom M-Pesa RDC', provider: 'M-Pesa', validationMode: 'ussd_push' },
-      { code: 'ligdicash_wallet', label: 'Portefeuille LigdiCash', provider: 'LigdiCash Wallet', validationMode: 'wallet_otp', isWallet: true }
+      { code: 'mtn_gn', label: 'MTN MoMo Guinée', provider: 'MTN MoMo' }
     ]
   }
 ]
 
-export type CheckoutFlow = 'redirect' | 'straight' | 'wallet'
+export type CheckoutFlow = 'softpay' | 'hosted'
 export type PurchaseKind = 'subscription' | 'pass' | 'rental' | 'gift'
 
 export type CheckoutRequest = {
@@ -164,7 +146,8 @@ export type CheckoutRequest = {
   countryIso?: string
   networkCode?: string
   otp?: string
-  flow: CheckoutFlow
+  flow?: CheckoutFlow
+  idempotencyKey?: string
 }
 
 export type CheckoutInitResult =
@@ -172,28 +155,35 @@ export type CheckoutInitResult =
       ok: true
       simulated?: boolean
       flow: CheckoutFlow
+      paymentId?: string
+      sessionId?: string
       txId: string
       purchaseKind?: PurchaseKind
       targetTitleId?: number | null
       giftCode?: string | null
       expiresAt?: string
       status: 'PENDING' | 'SUCCESS'
+      checkoutUrl?: string
       paymentUrl?: string
       requiresRedirect?: boolean
+      postOtpConfirm?: boolean
+      idempotencyKey?: string
       reference: string
     }
   | {
       ok: false
       error: string
       code?: string
-      txId?: string
+      otpRequired?: boolean
+      otpInstructions?: string
     }
 
 export type VerifyPaymentResult = {
   ok: boolean
+  paymentId?: string
+  sessionId?: string
   txId?: string
-  status: 'PENDING' | 'SUCCESS' | 'FAILED'
-  ligdicashStatus?: 'pending' | 'completed' | 'nocompleted'
+  status: 'PENDING' | 'SUCCESS' | 'FAILED' | 'CANCELLED' | 'EXPIRED'
   delivered: boolean
   purchaseKind?: PurchaseKind
   targetTitleId?: number | null
@@ -202,9 +192,17 @@ export type VerifyPaymentResult = {
   billingCycle?: string | null
   reference?: string
   charged?: string | null
+  net_amount?: string | null
   currency?: string
-  operatorName?: string | null
+  canRetry?: boolean
   error?: string
+}
+
+export function createIntentIdempotencyKey(prefix = 'kora'): string {
+  const uid = typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+  return `${prefix}-${uid}`
 }
 
 export async function processPaymentCheckout(req: CheckoutRequest, isSimulation: boolean): Promise<CheckoutInitResult> {
@@ -226,7 +224,8 @@ export async function processPaymentCheckout(req: CheckoutRequest, isSimulation:
     return {
       ok: true,
       simulated: true,
-      flow: 'redirect',
+      flow: 'softpay',
+      paymentId: ref,
       txId: ref,
       purchaseKind: req.purchaseKind || 'subscription',
       targetTitleId: sim.data?.title_id || req.targetTitleId || null,
@@ -241,39 +240,71 @@ export async function processPaymentCheckout(req: CheckoutRequest, isSimulation:
   if (!res.ok) {
     return {
       ok: false,
-      error: res.data.error || 'Le paiement n’a pas pu être initialisé. Veuillez réessayer.',
-      code: res.data.code,
-      txId: res.data.txId
+      error: res.data?.error || 'Le paiement n’a pas pu être initialisé. Veuillez réessayer.',
+      code: res.data?.code,
+      otpRequired: Boolean(res.data?.otpRequired),
+      otpInstructions: res.data?.otpInstructions
     }
   }
 
+  const resolvedUrl = res.data.checkoutUrl || res.data.paymentUrl || ''
+  const resolvedId = res.data.paymentId || res.data.sessionId || res.data.txId || `PAY-${Date.now().toString(36).toUpperCase()}`
+
   return {
     ok: true,
-    flow: (res.data.flow || req.flow) as CheckoutFlow,
-    txId: res.data.txId,
+    flow: res.data.flow === 'hosted' ? 'hosted' : 'softpay',
+    paymentId: res.data.paymentId,
+    sessionId: res.data.sessionId,
+    txId: resolvedId,
     purchaseKind: res.data.purchaseKind || req.purchaseKind,
     targetTitleId: res.data.targetTitleId || req.targetTitleId || null,
     giftCode: res.data.giftCode || null,
     status: 'PENDING',
-    paymentUrl: res.data.paymentUrl || '',
-    requiresRedirect: Boolean(res.data.requiresRedirect && res.data.paymentUrl),
-    reference: res.data.txId
+    checkoutUrl: resolvedUrl,
+    paymentUrl: resolvedUrl,
+    requiresRedirect: Boolean(res.data.requiresRedirect && resolvedUrl),
+    postOtpConfirm: Boolean(res.data.postOtpConfirm),
+    idempotencyKey: res.data.idempotencyKey || req.idempotencyKey,
+    reference: resolvedId
   }
 }
 
-export async function requestLigdicashWalletOtp(params: {
-  purchaseKind?: PurchaseKind
-  planId?: 'pass_24h' | 'pass_weekend' | 'premium' | 'family'
-  billing?: '24h' | 'weekend' | 'month' | 'year'
-  targetTitleId?: number
-  customerRef: string
-  countryIso: string
-}): Promise<{ ok: boolean; message?: string; error?: string }> {
-  const res = await apiPost<any>('/api/checkout?action=wallet-otp', params)
+export async function verifySaspayPayment(params: {
+  paymentId?: string
+  sessionId?: string
+  txId?: string
+}): Promise<VerifyPaymentResult> {
+  const res = await apiPost<any>('/api/checkout?action=verify', params)
   if (!res.ok) {
-    return { ok: false, error: res.data.error || 'Impossible d’envoyer le code de validation.' }
+    return {
+      ok: false,
+      status: 'PENDING',
+      delivered: false,
+      error: res.data?.error || 'Impossible de vérifier le paiement pour le moment.'
+    }
   }
-  return { ok: true, message: res.data.message || 'Code de validation envoyé.' }
+  return {
+    ok: true,
+    paymentId: res.data.paymentId,
+    sessionId: res.data.sessionId,
+    txId: res.data.txId || res.data.paymentId || params.txId,
+    status: (res.data.status || 'PENDING') as VerifyPaymentResult['status'],
+    delivered: Boolean(res.data.delivered),
+    purchaseKind: res.data.purchaseKind,
+    targetTitleId: res.data.targetTitleId ?? null,
+    giftCode: res.data.giftCode ?? null,
+    planId: res.data.planId ?? null,
+    billingCycle: res.data.billingCycle ?? null,
+    reference: res.data.reference || res.data.paymentId || params.txId,
+    charged: res.data.charged,
+    net_amount: res.data.net_amount,
+    currency: res.data.currency || 'XOF',
+    canRetry: Boolean(res.data.canRetry)
+  }
+}
+
+export async function verifyPaymentTransaction(txId: string): Promise<VerifyPaymentResult> {
+  return verifySaspayPayment({ txId })
 }
 
 export async function checkPaymentStatus(txId: string): Promise<VerifyPaymentResult> {
@@ -283,42 +314,15 @@ export async function checkPaymentStatus(txId: string): Promise<VerifyPaymentRes
       ok: false,
       status: 'PENDING',
       delivered: false,
-      error: res.data.error || 'Impossible de vérifier le paiement pour le moment.'
+      error: res.data?.error || 'Impossible de vérifier le paiement pour le moment.'
     }
   }
   return {
     ok: true,
+    paymentId: res.data.paymentId,
+    sessionId: res.data.sessionId,
     txId: res.data.txId || txId,
     status: (res.data.status || 'PENDING') as VerifyPaymentResult['status'],
-    ligdicashStatus: res.data.ligdicashStatus,
-    delivered: Boolean(res.data.delivered),
-    purchaseKind: res.data.purchaseKind,
-    targetTitleId: res.data.targetTitleId ?? null,
-    giftCode: res.data.giftCode ?? null,
-    planId: res.data.planId ?? null,
-    billingCycle: res.data.billingCycle ?? null,
-    reference: res.data.txId || txId,
-    charged: res.data.charged,
-    currency: res.data.currency || 'XOF',
-    operatorName: res.data.operatorName || null
-  }
-}
-
-export async function verifyPaymentTransaction(txId: string): Promise<VerifyPaymentResult> {
-  const res = await apiPost<any>('/api/checkout?action=verify', { txId })
-  if (!res.ok) {
-    return {
-      ok: false,
-      status: 'PENDING',
-      delivered: false,
-      error: res.data.error || 'Impossible de vérifier le paiement pour le moment.'
-    }
-  }
-  return {
-    ok: true,
-    txId: res.data.txId || txId,
-    status: (res.data.status || 'PENDING') as VerifyPaymentResult['status'],
-    ligdicashStatus: res.data.ligdicashStatus,
     delivered: Boolean(res.data.delivered),
     purchaseKind: res.data.purchaseKind,
     targetTitleId: res.data.targetTitleId ?? null,
@@ -327,15 +331,58 @@ export async function verifyPaymentTransaction(txId: string): Promise<VerifyPaym
     billingCycle: res.data.billingCycle ?? null,
     reference: res.data.reference || res.data.txId || txId,
     charged: res.data.charged,
+    net_amount: res.data.net_amount,
     currency: res.data.currency || 'XOF',
-    operatorName: res.data.operatorName || null
+    canRetry: Boolean(res.data.canRetry)
   }
 }
 
-export async function fetchPaymentConfig() {
+export async function confirmSaspayPaymentOtp(paymentId: string, otp: string): Promise<VerifyPaymentResult> {
+  const res = await apiPost<any>('/api/checkout?action=confirm-otp', { paymentId, otp })
+  if (!res.ok) {
+    return {
+      ok: false,
+      status: 'PENDING',
+      delivered: false,
+      error: res.data?.error || 'Code de validation invalide.'
+    }
+  }
+  return {
+    ok: true,
+    paymentId: res.data.paymentId || paymentId,
+    txId: res.data.txId || res.data.paymentId || paymentId,
+    status: (res.data.status || 'PENDING') as VerifyPaymentResult['status'],
+    delivered: Boolean(res.data.delivered),
+    purchaseKind: res.data.purchaseKind,
+    targetTitleId: res.data.targetTitleId ?? null,
+    giftCode: res.data.giftCode ?? null,
+    planId: res.data.planId ?? null,
+    billingCycle: res.data.billingCycle ?? null,
+    reference: res.data.reference || paymentId
+  }
+}
+
+export async function retrySaspayPayment(params: {
+  paymentId: string
+  idempotencyKey: string
+  methods?: string[]
+}): Promise<{ ok: boolean; checkoutUrl?: string; requiresRedirect?: boolean; error?: string }> {
+  const res = await apiPost<any>('/api/checkout?action=retry', params)
+  if (!res.ok) {
+    return { ok: false, error: res.data?.error || 'Impossible de relancer ce paiement.' }
+  }
+  return {
+    ok: true,
+    checkoutUrl: res.data.checkoutUrl || res.data.paymentUrl || '',
+    requiresRedirect: Boolean(res.data.requiresRedirect && (res.data.checkoutUrl || res.data.paymentUrl))
+  }
+}
+
+export async function fetchSaspayConfig() {
   return apiGet<{
     configured: boolean
-    mode: 'live' | 'unconfigured'
+    webhookConfigured: boolean
+    mode: 'test' | 'live' | 'unconfigured'
     catalog: Record<string, any>
   }>('/api/checkout?action=config')
 }

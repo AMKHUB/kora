@@ -15,7 +15,7 @@ import {
   validateUploadMeta
 } from '../server/supabaseServer.js'
 import { createR2UploadUrl, getR2Config, isR2Configured } from '../server/r2Storage.js'
-import ligdicashService from '../server/ligdicash.js'
+import { ensureSaspayConfig } from '../server/saspay.js'
 import {
   fetchYoutubeImportPreview,
   mirrorExternalImageToSupabase,
@@ -84,7 +84,7 @@ export default async function handler(req, res) {
       if (stats.error) return safeError(res, 400, 'Impossible de charger les statistiques.', stats.error)
       const r2 = getR2Config()
       const r2Active = r2.configured || Boolean(ps?.r2Enabled)
-      const lc = await ligdicashService.ensureConfig()
+      const sp = await ensureSaspayConfig()
       return sendJson(res, 200, {
         stats: stats.data,
         logs: logs.data || [],
@@ -96,8 +96,9 @@ export default async function handler(req, res) {
           maxVideoMb: r2Active ? 5120 : 50
         },
         paymentStatus: {
-          configured: lc.configured,
-          mode: lc.mode
+          configured: sp.configured,
+          webhookConfigured: sp.webhookConfigured,
+          mode: sp.mode
         }
       })
     }

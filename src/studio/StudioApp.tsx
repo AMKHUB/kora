@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { apiGet, apiPost, authErrorMessage, AuthUser, consumeAuthRedirectTokens, uploadFileToSignedUrl } from '../api'
 import { GoogleAuthButton } from '../auth'
-import { LIGDICASH_COUNTRIES } from '../billing'
+import { createIntentIdempotencyKey, SASPAY_COUNTRIES } from '../billing'
 import { isVideoFile, matchFilesToEpisodes, probeVideoDurationMin } from '../episodeMatcher'
 import { StudioTorrentApplyPayload, TorrentAndMetadataImporter } from '../TorrentImporter'
 import { Icon, MaintenancePage, Select } from '../ui'
@@ -1918,8 +1918,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
 
 function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string, kind?: 'ok' | 'err' | 'info') => void; onPayoutChange?: () => void }) {
   const [countryIso, setCountryIso] = useState('ML')
-  const [payoutMode, setPayoutMode] = useState<'direct' | 'wallet'>('direct')
-  const [topUpWallet, setTopUpWallet] = useState<1 | 0>(1)
+  const [method, setMethod] = useState('orange_ml')
   const [msisdn, setMsisdn] = useState('')
   const [amount, setAmount] = useState('10000')
   const [desc, setDesc] = useState('Reversement revenus créateur Kora Studio')
@@ -1927,7 +1926,7 @@ function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string
   const [busy, setBusy] = useState(false)
   const [msg, setMsg] = useState('')
 
-  const activeCountry = LIGDICASH_COUNTRIES.find(c => c.iso === countryIso) || LIGDICASH_COUNTRIES[0]
+  const activeCountry = SASPAY_COUNTRIES.find(c => c.iso === countryIso) || SASPAY_COUNTRIES[0]
 
   const loadPayouts = async () => {
     const r = await apiGet<{ payouts: any[] }>('/api/checkout?action=payouts')
@@ -1936,15 +1935,24 @@ function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string
 
   useEffect(() => { loadPayouts() }, [])
 
+  const onCountryChange = (iso: string) => {
+    setCountryIso(iso)
+    const found = SASPAY_COUNTRIES.find(c => c.iso === iso)
+    if (found?.networks[0]) {
+      setMethod(found.networks[0].code)
+    }
+    setMsg('')
+  }
+
   const submitPayout = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!msisdn.trim()) return
     setBusy(true); setMsg('')
     const r = await apiPost('/api/checkout?action=payout-init', {
+      idempotencyKey: createIntentIdempotencyKey('payout'),
       country: countryIso,
       currency: activeCountry.currency,
-      payoutMode,
-      topUpWallet: payoutMode === 'wallet' ? topUpWallet : undefined,
+      method,
       msisdn: msisdn.trim(),
       amount: amount.trim(),
       description: desc.trim()
@@ -1954,27 +1962,29 @@ function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string
       setMsg(r.data.error || 'Retrait impossible.')
       return
     }
+    const refId = r.data.payoutId || r.data.txId || ''
     setMsisdn('')
-    setMsg(
-      payoutMode === 'direct'
-        ? `Retrait Mobile Money initié (${r.data.txId}). Le statut sera mis à jour automatiquement ou via « Vérifier ».`
-        : `Retrait vers votre compte LigdiCash enregistré (${r.data.txId}). Cliquez sur « Vérifier » pour confirmer.`
-    )
+    setMsg(`Retrait Mobile Money initié via SasPay (${refId}). Le statut sera mis à jour automatiquement ou via « Vérifier ».`)
     notify('Demande de retrait initiée !', 'ok')
     loadPayouts()
     onPayoutChange?.()
   }
 
-  const verifyOne = async (txId: string) => {
+  const verifyOne = async (payoutId: string) => {
     setBusy(true)
-    const r = await apiPost('/api/checkout?action=payout-verify', { txId })
+    const r = await apiPost('/api/checkout?action=payout-verify', { payoutId })
     setBusy(false)
     if (!r.ok) {
       notify(r.data.error || 'Vérification impossible.', 'err')
       return
     }
-    const label = r.data.status === 'SUCCESS' ? 'Validé' : r.data.status === 'FAILED' ? 'Refusé' : 'En cours'
-    notify(`Statut du retrait : ${label}`, r.data.status === 'SUCCESS' ? 'ok' : 'info')
+    const st = String(r.data.status || '').toUpperCase()
+    const label = st === 'SUCCESS' || st === 'APPROVED' || st === 'COMPLETED'
+      ? 'Validé'
+      : st === 'FAILED' || st === 'CANCELLED'
+        ? 'Refusé'
+        : 'En cours'
+    notify(`Statut du retrait : ${label}`, st === 'SUCCESS' || st === 'APPROVED' || st === 'COMPLETED' ? 'ok' : 'info')
     loadPayouts()
     onPayoutChange?.()
   }
@@ -1982,25 +1992,26 @@ function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string
   return (
     <section className="panel form" style={{ maxWidth: 'none', marginTop: 18 }}>
       <div>
-        <h2>Retrait de revenus Mobile Money</h2>
+        <h2>Retrait de revenus Mobile Money (SasPay)</h2>
         <p className="mu">
-          Demandez un reversement direct vers votre numéro Mobile Money ou vers votre portefeuille LigdiCash.
+          Demandez un reversement direct vers votre compte Mobile Money ou Wave (Orange Money, Moov Money, Wave, MTN MoMo…).
         </p>
       </div>
 
       <form className="form" style={{ maxWidth: 'none' }} onSubmit={submitPayout}>
         <div className="inline">
           <label>Pays du bénéficiaire
-            <Select value={countryIso} onChange={e => setCountryIso(e.target.value)}>
-              {LIGDICASH_COUNTRIES.map(c => (
+            <Select value={countryIso} onChange={e => onCountryChange(e.target.value)}>
+              {SASPAY_COUNTRIES.map(c => (
                 <option key={c.iso} value={c.iso}>{c.name} ({c.currency})</option>
               ))}
             </Select>
           </label>
-          <label>Mode de versement
-            <Select value={payoutMode} onChange={e => setPayoutMode(e.target.value === 'wallet' ? 'wallet' : 'direct')}>
-              <option value="direct">Mobile Money direct (Orange, Moov, MTN…)</option>
-              <option value="wallet">Portefeuille LigdiCash</option>
+          <label>Opérateur Mobile Money
+            <Select value={method} onChange={e => setMethod(e.target.value)}>
+              {activeCountry.networks.map(n => (
+                <option key={n.code} value={n.code}>{n.label}</option>
+              ))}
             </Select>
           </label>
           <label>Montant ({activeCountry.currency})
@@ -2014,15 +2025,6 @@ function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string
             />
           </label>
         </div>
-
-        {payoutMode === 'wallet' && (
-          <label>Destination du portefeuille
-            <Select value={String(topUpWallet)} onChange={e => setTopUpWallet(e.target.value === '0' ? 0 : 1)}>
-              <option value="1">Créditer le portefeuille LigdiCash (instantané)</option>
-              <option value="0">Créditer puis transférer automatiquement vers Mobile Money lié</option>
-            </Select>
-          </label>
-        )}
 
         <div className="inline">
           <label>Numéro du bénéficiaire ({activeCountry.name})
@@ -2054,26 +2056,29 @@ function CreatorPayoutSection({ notify, onPayoutChange }: { notify: (msg: string
         <div className="tw" style={{ marginTop: 12 }}>
           <table>
             <thead>
-              <tr><th>Référence</th><th>Pays / Mode</th><th>Numéro</th><th>Montant</th><th>Opérateur</th><th>Statut</th><th>Action</th></tr>
+              <tr><th>Référence</th><th>Pays</th><th>Numéro</th><th>Montant</th><th>Opérateur</th><th>Statut</th><th>Action</th></tr>
             </thead>
             <tbody>
               {payouts.map(p => {
-                const st = String(p.status || '').toLowerCase()
+                const refId = p.saspay_payout_id || p.reference || p.tx_id || ''
+                const st = String(p.status || '').toUpperCase()
+                const isDone = st === 'SUCCESS' || st === 'COMPLETED' || st === 'APPROVED'
+                const isFailed = st === 'FAILED' || st === 'CANCELLED'
                 return (
                   <tr key={p.id}>
-                    <td>{p.tx_id}</td>
-                    <td>{p.country} · {p.payout_mode === 'wallet' ? 'Wallet' : 'Direct'}</td>
-                    <td>{p.recipient_phone}</td>
-                    <td>{Number(p.amount || 0).toLocaleString('fr-FR')} {p.currency}</td>
-                    <td>{p.operator_name || '—'}</td>
+                    <td>{refId}</td>
+                    <td>{p.country || 'ML'}</td>
+                    <td>{p.recipient_msisdn || p.recipient_phone || '—'}</td>
+                    <td>{Math.round(Number(p.amount || 0)).toLocaleString('fr-FR')} {p.currency || 'XOF'}</td>
+                    <td>{p.method || p.operator_name || '—'}</td>
                     <td>
-                      <span className={st === 'completed' ? 'pill-ok' : st === 'nocompleted' ? 'pill-accent' : 'pill-spec'}>
-                        {st === 'completed' ? 'Validé' : st === 'nocompleted' ? 'Refusé' : 'En cours'}
+                      <span className={isDone ? 'pill-ok' : isFailed ? 'pill-accent' : 'pill-spec'}>
+                        {isDone ? 'Validé' : isFailed ? 'Refusé' : 'En cours'}
                       </span>
                     </td>
                     <td>
-                      {p.tx_id && st !== 'completed' && (
-                        <button type="button" className="lnk" disabled={busy} onClick={() => verifyOne(p.tx_id)}>
+                      {refId && !isDone && (
+                        <button type="button" className="lnk" disabled={busy} onClick={() => verifyOne(refId)}>
                           Vérifier
                         </button>
                       )}
