@@ -263,22 +263,27 @@ function cleanEpisodeMeta(rawTitle, seriesTitle, fallbackNumber) {
   let title = String(rawTitle || '').replace(/#[A-Za-z0-9_À-ÿ-]+/g, '').replace(/\s+/g, ' ').trim()
   let season = 1
   let number = fallbackNumber
+  let hasExplicitNumber = false
 
-  const sxe = title.match(/\bS0?(\d{1,2})\s*[xXeE]\s*0?(\d{1,3})\b/)
-  const frSxE = title.match(/\bSaison\s*(\d{1,2})[^0-9]{1,12}[ÉE]pisode\s*(\d{1,3})\b/i)
-  const epOnly = title.match(/\b(?:[ÉE]pisode|Ep\.?)\s*0?(\d{1,3})\b/i)
+  const sxe = title.match(/\bS0?(\d{1,2})\s*[-–—._ ]*[xXeE]\s*[-–—._ ]*0?(\d{1,3})\b/)
+  const frSxE = title.match(/\bSaison\s*0?(\d{1,2})\s*[-–—:|/.,\s]{0,12}(?:[ÉE]pisode|[ÉE]p\.?)\s*[-–—:#N°\s]*0?(\d{1,3})\b/i)
+  const epOnly = title.match(/\b(?:[ÉE]pisode|[ÉE]p\.?|Partie|Part)\s*[-–—:#N°\s]*0?(\d{1,3})\b/i)
   const hashNum = title.match(/(?:^|\s)#0?(\d{1,3})\b/)
 
   if (sxe) {
     season = Math.max(1, Number(sxe[1]))
     number = Math.max(1, Number(sxe[2]))
+    hasExplicitNumber = true
   } else if (frSxE) {
     season = Math.max(1, Number(frSxE[1]))
     number = Math.max(1, Number(frSxE[2]))
+    hasExplicitNumber = true
   } else if (epOnly) {
     number = Math.max(1, Number(epOnly[1]))
+    hasExplicitNumber = true
   } else if (hashNum) {
     number = Math.max(1, Number(hashNum[1]))
+    hasExplicitNumber = true
   }
 
   if (seriesTitle) {
@@ -288,7 +293,7 @@ function cleanEpisodeMeta(rawTitle, seriesTitle, fallbackNumber) {
   }
 
   if (!title) title = `Épisode ${number}`
-  return { season, number, title: title.slice(0, 120) }
+  return { season, number, hasExplicitNumber, title: title.slice(0, 120) }
 }
 
 function inferKoraType(title, description, durationMin, isMultiEpisode) {
@@ -394,7 +399,7 @@ export async function fetchYoutubeImportPreview(rawUrl) {
       const ownerHeader = data?.header?.playlistHeaderRenderer?.ownerText
       if (!author && ownerHeader) author = readRunsText(ownerHeader).trim()
 
-      const renderers = walkRenderers(data, 'playlistVideoRenderer', [], 60)
+      const renderers = walkRenderers(data, 'playlistVideoRenderer', [], 100)
       for (let i = 0; i < renderers.length; i++) {
         const r = renderers[i]
         const vid = String(r.videoId || '').trim()
@@ -433,18 +438,26 @@ export async function fetchYoutubeImportPreview(rawUrl) {
     }
 
     const cleanSeriesTitle = (playlistTitle || collected[0].rawTitle || 'Nouvelle série').slice(0, 160)
-    const episodes = collected.slice(0, 60).map((item, idx) => {
+    const rawEpisodes = collected.slice(0, 100).map((item, idx) => {
       const epMeta = cleanEpisodeMeta(item.rawTitle, cleanSeriesTitle, idx + 1)
       return {
         videoId: item.videoId,
         season: epMeta.season,
         number: epMeta.number,
+        hasExplicitNumber: epMeta.hasExplicitNumber,
+        origIdx: idx,
         title: epMeta.title,
         synopsis: item.description.slice(0, 950),
         duration_min: item.duration_min || 20,
         thumbnail_url: item.thumbnail_url
       }
     })
+    // Si la playlist YouTube est triée du plus récent au plus ancien (ex. Ép. 35 -> Ép. 1), remettre dans l'ordre chronologique S1·E1, S1·E2...
+    const explicitCount = rawEpisodes.filter(e => e.hasExplicitNumber).length
+    if (explicitCount >= 2) {
+      rawEpisodes.sort((a, b) => (a.season - b.season) || (a.number - b.number) || (a.origIdx - b.origIdx))
+    }
+    const episodes = rawEpisodes.map(({ hasExplicitNumber: _h, origIdx: _o, ...rest }) => rest)
 
     const thumbs = await bestYoutubeThumbs(episodes[0].videoId)
     const avgDur = Math.max(1, Math.round(episodes.reduce((s, e) => s + (e.duration_min || 20), 0) / episodes.length))

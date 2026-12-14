@@ -1206,7 +1206,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
     setYtTransferStatus(
       okCount > 0
         ? `✓ ${okCount} / ${targets.length} épisode(s) téléchargé(s) et hébergé(s) directement sur Kora !`
-        : 'Extraction serveur restreinte par YouTube : les épisodes restent prêts en lecture intégrée.'
+        : 'YouTube bloque l’extraction directe depuis les serveurs cloud Vercel sur cette vidéo : la lecture intégrée YouTube reste active, ou glissez vos fichiers MP4 ci-dessous.'
     )
   }
 
@@ -1302,12 +1302,17 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
     setEpisodes(list => list.filter(e => e.localId !== localId))
   }
 
-  const uploadSignedAsset = async (bucket: 'posters' | 'videos', prefix: string, file: File) => {
+  const uploadSignedAsset = async (
+    bucket: 'posters' | 'videos',
+    prefix: string,
+    file: File,
+    onPct?: (pct: number) => void
+  ) => {
     const sign = await apiPost<{ signedUrl: string; path: string; publicUrl?: string }>('/api/studio?action=sign-upload', {
-      bucket, prefix, fileName: file.name, mime: file.type, sizeBytes: file.size
+      bucket, prefix, fileName: file.name, mime: file.type || (bucket === 'videos' ? 'video/mp4' : 'image/jpeg'), sizeBytes: file.size
     })
     if (!sign.ok || !sign.data.signedUrl) throw new Error(sign.data.error || 'Impossible de préparer le téléversement.')
-    const up = await uploadFileToSignedUrl(sign.data.signedUrl, file)
+    const up = await uploadFileToSignedUrl(sign.data.signedUrl, file, onPct)
     if (!up.ok) throw new Error(up.error || 'Échec du téléversement.')
     return { path: sign.data.path, publicUrl: sign.data.publicUrl || '' }
   }
@@ -1351,9 +1356,13 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
           const ep = episodes[i]
           let videoAsset: { storage_path: string; size_bytes: number; mime: string } | undefined
           if (ep.file) {
-            setStatusMsg(`Envoi vidéo S${ep.season}E${ep.number} (${ep.file.name})…`)
-            const up = await uploadSignedAsset('videos', `ep-s${ep.season}e${ep.number}`, ep.file)
-            videoAsset = { storage_path: up.path, size_bytes: ep.file.size, mime: ep.file.type }
+            const sizeMo = Math.max(1, Math.round(ep.file.size / 1048576))
+            setStatusMsg(`Envoi vidéo S${ep.season}E${ep.number} (0% · ${sizeMo} Mo)…`)
+            const up = await uploadSignedAsset('videos', `ep-s${ep.season}e${ep.number}`, ep.file, pct => {
+              setStatusMsg(`Envoi vidéo S${ep.season}E${ep.number} (${pct}% · ${sizeMo} Mo)…`)
+              setProgressPct(45 + Math.round(((i + pct / 100) / Math.max(1, episodes.length)) * 40))
+            })
+            videoAsset = { storage_path: up.path, size_bytes: ep.file.size, mime: ep.file.type || 'video/mp4' }
           } else if (ep.uploadedStoragePath) {
             videoAsset = {
               storage_path: ep.uploadedStoragePath,
@@ -1378,9 +1387,13 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
           setProgressPct(45 + Math.round(((i + 1) / Math.max(1, episodes.length)) * 35))
         }
       } else if (mainVideoFile) {
-        setStatusMsg(`Envoi de la vidéo ${mainVideoFile.name}…`); setProgressPct(65)
-        const up = await uploadSignedAsset('videos', 'film', mainVideoFile)
-        mainVideoAsset = { storage_path: up.path, size_bytes: mainVideoFile.size, mime: mainVideoFile.type }
+        const sizeMo = Math.max(1, Math.round(mainVideoFile.size / 1048576))
+        setStatusMsg(`Envoi de la vidéo (0% · ${sizeMo} Mo)…`); setProgressPct(45)
+        const up = await uploadSignedAsset('videos', 'film', mainVideoFile, pct => {
+          setStatusMsg(`Envoi de la vidéo (${pct}% · ${sizeMo} Mo)…`)
+          setProgressPct(45 + Math.round((pct / 100) * 40))
+        })
+        mainVideoAsset = { storage_path: up.path, size_bytes: mainVideoFile.size, mime: mainVideoFile.type || 'video/mp4' }
       } else if (mainUploadedAsset) {
         mainVideoAsset = mainUploadedAsset
       }
@@ -1545,7 +1558,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
 
                   {(mainYoutubeId || episodes.some(e => e.youtubeId)) && (
                     <div className="form" style={{ maxWidth: 'none', marginTop: 8 }}>
-                      <div className="chips" role="radiogroup" aria-label="Mode YouTube Studio">
+                      <div className="chips" role="radiogroup" aria-label="Mode YouTube Studio" style={{ flexWrap: 'wrap', overflowX: 'visible' }}>
                         <button
                           type="button"
                           className={'chip' + (ytDeliveryMode === 'embed' ? ' on' : '')}

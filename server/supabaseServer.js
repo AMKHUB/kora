@@ -394,14 +394,25 @@ export function safeError(res, status, publicMsg, internalErr) {
 }
 
 export function safeName(n) {
-  return String(n || 'file')
+  const raw = String(n || 'file')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+
+  // Toujours préserver l'extension réelle (.mp4, .mkv, .webm, .mov, .webp, .jpg...) même si le nom dépasse 80 caractères
+  const extMatch = raw.match(/\.([A-Za-z0-9]{2,5})$/)
+  const ext = extMatch ? extMatch[1].toLowerCase() : ''
+  const stemRaw = extMatch ? raw.slice(0, -extMatch[0].length) : raw
+
+  const cleanStem = stemRaw
     .replace(/[/\\]+/g, '_')
     .replace(/\.{2,}/g, '_')
     .replace(/[^a-zA-Z0-9._-]/g, '_')
-    .replace(/^\.+|\.+$/g, '')
-    .slice(0, 80) || 'file'
+    .replace(/^[._-]+|[._-]+$/g, '')
+
+  const maxStem = ext ? Math.max(12, 80 - ext.length - 1) : 80
+  const finalStem = (cleanStem.slice(0, maxStem).replace(/[._-]+$/g, '') || 'file')
+  return ext ? `${finalStem}.${ext}` : finalStem
 }
 
 const ALLOWED_POSTER_EXT = new Set(['jpg', 'jpeg', 'png', 'webp'])

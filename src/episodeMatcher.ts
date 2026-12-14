@@ -50,17 +50,17 @@ function parseVideoFilename(fileName: string) {
   let explicitSeason: number | null = null
   let explicitEp: number | null = null
 
-  // 1. Format explicite Saison + Épisode (S01E02, S01.E02, Saison 1 Épisode 2, 1x02)
+  // 1. Format explicite Saison + Épisode (S01E02, S01.E02, Saison 1 - Épisode -31, 1x02)
   const sxeMatch =
-    spaced.match(/\bS(?:aison\s*)?0*(\d{1,2})\s*[-xXeE ]*\s*(?:E(?:p(?:isode)?)?\s*|Épisode\s*)0*(\d{1,3})\b/i)
+    spaced.match(/\bS(?:aison\s*)?0*(\d{1,2})\s*[-–—:|/xXeE ]*\s*(?:E(?:p(?:isode)?)?|Épisode)\s*[-–—:#N°\s]*0*(\d{1,3})\b/i)
     || spaced.match(/\b0*(\d{1,2})x0*(\d{1,3})\b/i)
 
   if (sxeMatch) {
     explicitSeason = Math.max(1, Math.min(99, Number(sxeMatch[1])))
     explicitEp = Math.max(1, Math.min(300, Number(sxeMatch[2])))
   } else {
-    // 2. Marqueur Épisode explicite (Ep 3, Episode 03, Partie 2, #4)
-    const epMatch = spaced.match(/(?:^|[\s\-[\](])(?:[eé]pisode|[eé]p|partie|part|pt|chapitre|chap|#)\s*0*(\d{1,3})(?=$|[\s\-\])])/i)
+    // 2. Marqueur Épisode explicite (Ep 3, Episode -31, Partie 2, #4)
+    const epMatch = spaced.match(/(?:^|[\s\-[\](])(?:[eé]pisode|[eé]p|partie|part|pt|chapitre|chap|#)\s*[-–—:#N°\s]*0*(\d{1,3})(?=$|[\s\-\])])/i)
     if (epMatch) {
       explicitEp = Math.max(1, Math.min(300, Number(epMatch[1])))
     }
@@ -126,23 +126,35 @@ export function matchFilesToEpisodes(
     })
   }
 
+  // Extraire aussi le vrai numéro mentionné dans le titre de l'épisode (ex. "SAISON 1 - EPISODE -31" même si ep.number valait 3)
+  const enrichedEps = sortedEps.map(ep => {
+    const titleMeta = parseVideoFilename(ep.title)
+    return {
+      ep,
+      effectiveSeason: titleMeta.explicitSeason ?? ep.season,
+      effectiveEp: titleMeta.explicitEp ?? ep.number
+    }
+  })
+
   // Passe 1 : correspondance exacte Saison + Épisode (S01E03)
   parsedFiles.forEach((pf, idx) => {
     if (pf.meta.explicitSeason === null || pf.meta.explicitEp === null) return
-    const target = sortedEps.find(
-      ep => !usedEps.has(ep.idKey) && ep.season === pf.meta.explicitSeason && ep.number === pf.meta.explicitEp
-    )
-    if (target) pickEpisode(idx, target, 'sxe')
+    const hit =
+      enrichedEps.find(x => !usedEps.has(x.ep.idKey) && x.effectiveSeason === pf.meta.explicitSeason && x.effectiveEp === pf.meta.explicitEp)
+      || enrichedEps.find(x => !usedEps.has(x.ep.idKey) && x.ep.season === pf.meta.explicitSeason && x.ep.number === pf.meta.explicitEp)
+    if (hit) pickEpisode(idx, hit.ep, 'sxe')
   })
 
   // Passe 2 : numéro d'épisode explicite (Ep 3, Episode 03, #3)
   parsedFiles.forEach((pf, idx) => {
     if (assignedByFileIdx.has(idx) || pf.meta.explicitEp === null) return
-    const target = sortedEps.find(ep => !usedEps.has(ep.idKey) && ep.number === pf.meta.explicitEp)
-    if (target) pickEpisode(idx, target, 'ep_num')
+    const hit =
+      enrichedEps.find(x => !usedEps.has(x.ep.idKey) && x.effectiveEp === pf.meta.explicitEp)
+      || enrichedEps.find(x => !usedEps.has(x.ep.idKey) && x.ep.number === pf.meta.explicitEp)
+    if (hit) pickEpisode(idx, hit.ep, 'ep_num')
   })
 
-  // Passe 3 : similarité sur les mots distinctifs du titre (ex. "La trahison.mp4" -> "Épisode 2 - La trahison")
+  // Passe 3 : similarité sur les mots distinctifs du titre — uniquement si le fichier N'A PAS un numéro d'épisode explicite contradictoire !
   if (sortedEps.length > 0) {
     const epTokenSets = sortedEps.map(ep => ({ ep, rawTokens: tokenizeWords(ep.title) }))
     const docFreq = new Map<string, number>()
@@ -159,7 +171,7 @@ export function matchFilesToEpisodes(
 
     const candidates: { fileIdx: number; ep: MatchableEpisode; score: number }[] = []
     parsedFiles.forEach((pf, idx) => {
-      if (assignedByFileIdx.has(idx) || !pf.meta.tokens.length) return
+      if (assignedByFileIdx.has(idx) || pf.meta.explicitEp !== null || !pf.meta.tokens.length) return
       const fSet = new Set(pf.meta.tokens)
       for (const item of epDistinct) {
         if (usedEps.has(item.ep.idKey) || !item.tokens.length) continue
@@ -184,14 +196,15 @@ export function matchFilesToEpisodes(
 
   // Passe 4 : numéro libre en début/fin de fichier ("02 - Suite.mp4")
   parsedFiles.forEach((pf, idx) => {
-    if (assignedByFileIdx.has(idx) || pf.meta.looseNum === null) return
+    if (assignedByFileIdx.has(idx) || pf.meta.explicitEp !== null || pf.meta.looseNum === null) return
     const target = sortedEps.find(ep => !usedEps.has(ep.idKey) && ep.number === pf.meta.looseNum)
     if (target) pickEpisode(idx, target, 'number')
   })
 
-  // Passe 5 : association séquentielle par ordre naturel (Intl.Collator numeric: true) sur les épisodes restants
-  parsedFiles.forEach((_pf, idx) => {
-    if (assignedByFileIdx.has(idx)) return
+  // Passe 5 : association séquentielle par ordre naturel — uniquement pour les fichiers SANS numéro d'épisode explicite
+  // (évite d'associer "EPISODE 3.mp4" à "EPISODE 31" quand l'épisode 3 n'était pas dans la liste !)
+  parsedFiles.forEach((pf, idx) => {
+    if (assignedByFileIdx.has(idx) || pf.meta.explicitEp !== null) return
     const nextEp = sortedEps.find(ep => !usedEps.has(ep.idKey))
     if (nextEp) pickEpisode(idx, nextEp, 'order')
   })

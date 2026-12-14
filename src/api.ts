@@ -59,9 +59,40 @@ export async function apiPost<T = any>(path: string, body: Record<string, unknow
   }
 }
 
-export async function uploadFileToSignedUrl(signedUrl: string, file: File): Promise<{ ok: boolean; error?: string }> {
+export async function uploadFileToSignedUrl(
+  signedUrl: string,
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<{ ok: boolean; error?: string }> {
+  const isR2 = signedUrl.includes('r2.cloudflarestorage.com') || signedUrl.includes('X-Amz-Signature=') || signedUrl.includes('.workers.dev/')
+  if (isR2 && typeof XMLHttpRequest !== 'undefined') {
+    return new Promise(resolve => {
+      const xhr = new XMLHttpRequest()
+      xhr.open('PUT', signedUrl, true)
+      xhr.setRequestHeader('Content-Type', file.type || 'video/mp4')
+      xhr.upload.onprogress = ev => {
+        if (ev.lengthComputable && ev.total > 0) {
+          onProgress?.(Math.min(99, Math.max(1, Math.round((ev.loaded / ev.total) * 100))))
+        }
+      }
+      xhr.onload = () => {
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress?.(100)
+          resolve({ ok: true })
+        } else {
+          const large = /exceed|size|large|413/i.test(xhr.responseText || '') || xhr.status === 413
+          resolve({
+            ok: false,
+            error: large ? 'Fichier trop volumineux.' : `Échec de l’envoi du fichier (${xhr.status}). Veuillez réessayer.`
+          })
+        }
+      }
+      xhr.onerror = () => resolve({ ok: false, error: 'Erreur réseau lors du téléversement du fichier.' })
+      xhr.send(file)
+    })
+  }
+
   try {
-    const isR2 = signedUrl.includes('r2.cloudflarestorage.com') || signedUrl.includes('X-Amz-Signature=') || signedUrl.includes('.workers.dev/')
     let res: Response
     if (isR2) {
       res = await fetch(signedUrl, {
@@ -85,6 +116,7 @@ export async function uploadFileToSignedUrl(signedUrl: string, file: File): Prom
           : 'Échec de l’envoi du fichier. Veuillez réessayer.'
       }
     }
+    onProgress?.(100)
     return { ok: true }
   } catch {
     return { ok: false, error: 'Erreur réseau lors du téléversement du fichier.' }
