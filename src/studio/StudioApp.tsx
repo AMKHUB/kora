@@ -5,6 +5,7 @@ import { createIntentIdempotencyKey, SASPAY_COUNTRIES } from '../billing'
 import { isVideoFile, matchFilesToEpisodes, probeVideoDurationMin } from '../episodeMatcher'
 import { StudioTorrentApplyPayload, TorrentAndMetadataImporter } from '../TorrentImporter'
 import { Icon, MaintenancePage, Select } from '../ui'
+import { transferYoutubeVideoToKora, YoutubeRightsBasis } from '../youtubeTransferClient'
 
 function KoraStudioIcon({ size = 34 }: { size?: number }) {
   return (
@@ -47,6 +48,7 @@ type EpisodeDraft = {
   file?: File
   videoPreviewUrl?: string
   hasUploadedVideo?: boolean
+  youtubeId?: string
   webSeedUrl?: string
   sizeBytes?: number
   uploadedStoragePath?: string
@@ -1005,6 +1007,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   const [mainVideoFile, setMainVideoFile] = useState<File | null>(null)
   const [mainVideoPreview, setMainVideoPreview] = useState('')
   const [mainWebSeedUrl, setMainWebSeedUrl] = useState('')
+  const [mainYoutubeId, setMainYoutubeId] = useState('')
   const [mainUploadedAsset, setMainUploadedAsset] = useState<{ storage_path: string; size_bytes: number; mime: string } | null>(null)
   const [torrentOpen, setTorrentOpen] = useState(false)
   const [subFile, setSubFile] = useState<File | null>(null)
@@ -1026,6 +1029,11 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
   const [ytImportBusy, setYtImportBusy] = useState(false)
   const [ytImportMsg, setYtImportMsg] = useState('')
   const [ytImportErr, setYtImportErr] = useState('')
+  const [ytDeliveryMode, setYtDeliveryMode] = useState<'embed' | 'download_r2'>('embed')
+  const [ytRightsBasis, setYtRightsBasis] = useState<YoutubeRightsBasis>('own_channel')
+  const [ytRightsConfirmed, setYtRightsConfirmed] = useState(false)
+  const [ytTransferBusy, setYtTransferBusy] = useState(false)
+  const [ytTransferStatus, setYtTransferStatus] = useState('')
   const [batchSummary, setBatchSummary] = useState('')
 
   const handleBatchEpisodeFiles = (fileList: FileList | File[] | null | undefined) => {
@@ -1088,7 +1096,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
 
   const runYoutubePrefill = async () => {
     if (!ytImportUrl.trim()) return
-    setYtImportBusy(true); setYtImportErr(''); setYtImportMsg(''); setBatchSummary('')
+    setYtImportBusy(true); setYtImportErr(''); setYtImportMsg(''); setBatchSummary(''); setYtTransferStatus('')
     const r = await apiPost<{ preview: any; error?: string }>('/api/studio?action=import-youtube-preview', { url: ytImportUrl.trim() })
     setYtImportBusy(false)
     if (!r.ok || !r.data.preview) {
@@ -1106,8 +1114,13 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
     if (p.director) setDirector(p.director)
     if (p.poster_url) { setPosterFile(null); setPosterUrl(p.poster_url) }
     if (p.backdrop_url) { setBackdropFile(null); setBackdropUrl(p.backdrop_url) }
+    setYtDeliveryMode('embed')
+    setYtRightsBasis(p.isCreativeCommons ? 'cc_by' : 'own_channel')
+    setYtRightsConfirmed(Boolean(p.isCreativeCommons))
+
     const epsCount = Array.isArray(p.episodes) ? p.episodes.length : 0
     if (epsCount > 0) {
+      setMainYoutubeId('')
       setEpisodes(p.episodes.map((ep: any, idx: number) => ({
         localId: `ep-imp-${Date.now()}-${idx}`,
         season: Number(ep.season) || 1,
@@ -1115,12 +1128,86 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         title: ep.title || `Épisode ${idx + 1}`,
         synopsis: ep.synopsis || '',
         duration_min: Number(ep.duration_min) || 20,
-        intro_end_sec: 0
+        intro_end_sec: 0,
+        youtubeId: ep.videoId || undefined
       })))
-      setYtImportMsg(`Fiche, couverture et ${epsCount} épisode${epsCount > 1 ? 's' : ''} pré-remplis ! Déposez toutes vos vidéos ci-dessous : le tri est automatique.`)
+      setYtImportMsg(`Fiche, affiche et ${epsCount} épisode${epsCount > 1 ? 's' : ''} prêts ! La lecture intégrée est active par défaut, ou choisissez l’hébergement direct sur Kora ci-dessous.`)
     } else {
-      setYtImportMsg('Fiche et couverture pré-remplies ! Joignez votre vidéo ci-dessous ou passez à la publication.')
+      setMainYoutubeId(p.videoId || '')
+      setYtImportMsg('Fiche, affiche et lecture intégrée YouTube prêtes ! Vous pouvez publier immédiatement ou transférer la vidéo sur Kora ci-dessous.')
     }
+  }
+
+  const runStudioYoutubeHostingTransfer = async () => {
+    if (!ytRightsConfirmed) {
+      setYtImportErr('Confirmez que la vidéo appartient à votre chaîne ou est sous licence CC-BY avant de lancer l’hébergement sur Kora.')
+      return
+    }
+    setYtImportErr('')
+    setYtTransferBusy(true)
+
+    if (type !== 'series' && mainYoutubeId) {
+      setYtTransferStatus(`Téléchargement & envoi sur Kora de « ${title} »…`)
+      const tr = await transferYoutubeVideoToKora(
+        '/api/studio',
+        { videoId: mainYoutubeId, title, rightsBasis: ytRightsBasis, rightsConfirmed: true },
+        (pct, _spd, q) => setYtTransferStatus(`Téléchargement & hébergement sur Kora (${q}) : ${pct}%…`)
+      )
+      setYtTransferBusy(false)
+      if (!tr.ok) {
+        setYtTransferStatus('')
+        setYtImportErr(tr.error)
+        return
+      }
+      setMainUploadedAsset({ storage_path: tr.storagePath, size_bytes: tr.sizeBytes, mime: 'video/mp4' })
+      setYtTransferStatus(`✓ Vidéo hébergée directement sur Kora (${tr.qualityLabel}). Vous pouvez publier !`)
+      return
+    }
+
+    const targets = episodes.filter(e => e.youtubeId && !e.uploadedStoragePath && !e.file)
+    if (!targets.length) {
+      setYtTransferBusy(false)
+      setYtTransferStatus('Tous les épisodes disposent déjà d’une vidéo hébergée sur Kora.')
+      return
+    }
+
+    let okCount = 0
+    for (let i = 0; i < targets.length; i++) {
+      const ep = targets[i]
+      setYtTransferStatus(`Épisode ${i + 1} / ${targets.length} (S${ep.season}E${ep.number} — ${ep.title}) : préparation…`)
+      const tr = await transferYoutubeVideoToKora(
+        '/api/studio',
+        {
+          videoId: ep.youtubeId!,
+          title: `S${ep.season}E${ep.number}-${ep.title}`,
+          rightsBasis: ytRightsBasis,
+          rightsConfirmed: true
+        },
+        (pct, _spd, q) => setYtTransferStatus(`Épisode ${i + 1} / ${targets.length} (${q}) : ${pct}% transféré sur Kora…`)
+      )
+      if (tr.ok) {
+        okCount++
+        setEpisodes(list =>
+          list.map(x =>
+            x.localId === ep.localId
+              ? {
+                  ...x,
+                  hasUploadedVideo: true,
+                  uploadedStoragePath: tr.storagePath,
+                  sizeBytes: tr.sizeBytes,
+                  mime: 'video/mp4'
+                }
+              : x
+          )
+        )
+      }
+    }
+    setYtTransferBusy(false)
+    setYtTransferStatus(
+      okCount > 0
+        ? `✓ ${okCount} / ${targets.length} épisode(s) téléchargé(s) et hébergé(s) directement sur Kora !`
+        : 'Extraction serveur restreinte par YouTube : les épisodes restent prêts en lecture intégrée.'
+    )
   }
 
   const handleCoverFile = async (file: File | undefined, kind: 'poster' | 'backdrop') => {
@@ -1283,6 +1370,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
             synopsis: ep.synopsis,
             duration_min: ep.duration_min,
             intro_end_sec: ep.intro_end_sec,
+            youtubeId: ep.youtubeId,
             webSeedUrl: ep.webSeedUrl,
             sizeBytes: ep.sizeBytes,
             videoAsset
@@ -1321,6 +1409,7 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
         backdrop_url: finalBackdrop,
         episodes: epPayloads,
         mainVideoAsset,
+        mainYoutubeId: mainYoutubeId || undefined,
         mainWebSeedUrl: mainWebSeedUrl || undefined
       })
       if (!saveRes.ok) throw new Error(saveRes.data.error || 'Erreur lors de la sauvegarde.')
@@ -1448,11 +1537,54 @@ function UploadWizard({ initial, channel, onSaved, onCancel }: {
                     />
                     <button type="button" className="btn p" disabled={ytImportBusy || !ytImportUrl.trim()} onClick={runYoutubePrefill}>
                       <Icon n="sparkles" s={16} />
-                      {ytImportBusy ? 'Analyse…' : 'Pré-remplir'}
+                      {ytImportBusy ? 'Analyse…' : 'Importer'}
                     </button>
                   </div>
                   {ytImportMsg && <p className="status-box" role="status">{ytImportMsg}</p>}
                   {ytImportErr && <p className="err-msg" role="alert">{ytImportErr}</p>}
+
+                  {(mainYoutubeId || episodes.some(e => e.youtubeId)) && (
+                    <div className="form" style={{ maxWidth: 'none', marginTop: 8 }}>
+                      <div className="chips" role="radiogroup" aria-label="Mode YouTube Studio">
+                        <button
+                          type="button"
+                          className={'chip' + (ytDeliveryMode === 'embed' ? ' on' : '')}
+                          onClick={() => setYtDeliveryMode('embed')}
+                        >
+                          Lecture intégrée dans Kora (par défaut)
+                        </button>
+                        <button
+                          type="button"
+                          className={'chip' + (ytDeliveryMode === 'download_r2' ? ' on' : '')}
+                          onClick={() => setYtDeliveryMode('download_r2')}
+                        >
+                          Télécharger & héberger sur Kora (ma chaîne / CC-BY)
+                        </button>
+                      </div>
+
+                      {ytDeliveryMode === 'download_r2' && (
+                        <div className="form" style={{ maxWidth: 'none' }}>
+                          <label>Cadre d’autorisation
+                            <Select value={ytRightsBasis} onChange={e => setYtRightsBasis(e.target.value === 'cc_by' ? 'cc_by' : 'own_channel')}>
+                              <option value="own_channel">Cette vidéo ou playlist provient de ma propre chaîne YouTube</option>
+                              <option value="cc_by">Œuvre sous licence Creative Commons (CC-BY)</option>
+                            </Select>
+                          </label>
+                          <label className="chk" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <input type="checkbox" checked={ytRightsConfirmed} onChange={e => setYtRightsConfirmed(e.target.checked)} />
+                            <span>Je certifie détenir les droits de diffusion ou utiliser une œuvre CC-BY autorisant l’hébergement sur Kora.</span>
+                          </label>
+                          <div className="btns flush">
+                            <button type="button" className="btn p" disabled={ytTransferBusy} onClick={runStudioYoutubeHostingTransfer}>
+                              <Icon n="upload" s={16} />
+                              {ytTransferBusy ? 'Transfert vers Kora en cours…' : 'Télécharger depuis YouTube & héberger sur Kora'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                      {ytTransferStatus && <p className="status-box" role="status">{ytTransferStatus}</p>}
+                    </div>
+                  )}
 
                   {(ytImportMsg || (type === 'series' && episodes.length > 1)) && (
                     type === 'series' ? (

@@ -38,6 +38,12 @@ type AdDecision = {
   midrollIntervalMin?: number
 }
 
+function extractYoutubeEmbedId(rawUrl: string): string {
+  if (!rawUrl) return ''
+  const m = rawUrl.match(/(?:youtube(?:-nocookie)?\.com\/(?:embed\/|watch\?v=)|youtu\.be\/)([A-Za-z0-9_-]{11})/)
+  return m ? m[1] : ''
+}
+
 const fmt = (s: number) => {
   const sec = Math.max(0, Math.floor(s))
   const h = Math.floor(sec / 3600)
@@ -271,6 +277,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
     let off = false
     let revokeOfflineUrl: (() => void) | null = null
     setStreamErr(null)
+    setSrc('')
     setVideoReady(false)
     setIsOfflineStream(false)
     setTracks([])
@@ -349,8 +356,18 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
     }
   }, [id, epNum, seasonNum, trailer, session?.user.id])
 
+  const youtubeEmbedId = useMemo(() => extractYoutubeEmbedId(src), [src])
+
   // Initialisation HLS.js adaptatif (ABR optimisé 3G/4G/Fibre + reprise auto sur coupure) ou flux MP4/WebM
   useEffect(() => {
+    if (youtubeEmbedId) {
+      hlsRef.current?.destroy()
+      hlsRef.current = null
+      setHlsLevels([])
+      setHlsAudioTracks([])
+      setActiveBitrate('')
+      return
+    }
     const v = vref.current
     if (!v || !src) return
     hlsRef.current?.destroy()
@@ -777,7 +794,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
           wake()
         }}
       >
-        {!isAdActive && !streamErr && !screenLocked && (
+        {!isAdActive && !streamErr && !screenLocked && !youtubeEmbedId && (
           <>
             <div
               className="tap-zone left"
@@ -798,7 +815,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
             {tapFeedback === 'left' ? '« −10 s' : '+10 s »'}
           </div>
         )}
-        {(!src || !videoReady) && <Poster item={it} wide />}
+        {(!src || (!videoReady && !youtubeEmbedId)) && <Poster item={it} wide />}
 
         {!src && !streamErr && !isAdActive && (
           <div className={'demo-reel' + (play ? ' playing' : '')} aria-hidden="true">
@@ -810,7 +827,20 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
           </div>
         )}
 
-        {src && (
+        {src && youtubeEmbedId && !isAdActive && !streamErr && (
+          <iframe
+            key={`${youtubeEmbedId}-${seasonNum}-${epNum}`}
+            className="yt-stage-iframe"
+            src={`https://www.youtube-nocookie.com/embed/${youtubeEmbedId}?autoplay=1&rel=0&modestbranding=1&playsinline=1&iv_load_policy=3&hl=fr`}
+            title={currentEp ? `${it.title} — S${seasonNum} E${currentEp.number}` : it.title}
+            allow="autoplay; encrypted-media; fullscreen; picture-in-picture"
+            allowFullScreen
+            referrerPolicy="strict-origin-when-cross-origin"
+            onLoad={() => { setVideoReady(true); setBuffering(false) }}
+          />
+        )}
+
+        {src && !youtubeEmbedId && (
           <video
             ref={vref}
             crossOrigin={videoCrossOrigin}
@@ -988,6 +1018,20 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
               <Icon n="unlock" s={17} />
               <span>Écran verrouillé · Appuyer pour déverrouiller</span>
             </button>
+          </div>
+        ) : youtubeEmbedId ? (
+          <div className={'yt-top-bar' + (ui ? '' : ' off')}>
+            <a className="icon-btn" href={`#/titre/${id}`} aria-label="Retour à la fiche"><Icon n="back" /></a>
+            <div className="player-title">
+              <b>{it.title}</b>
+              {currentEp && <small>Saison {seasonNum} · Épisode {currentEp.number} — {currentEp.title}</small>}
+            </div>
+            {nextEp && (
+              <a className="btn p" href={`#/lire/${id}?s=${seasonNum}&e=${nextEp.number}`}>
+                Épisode suivant : E{nextEp.number}
+              </a>
+            )}
+            <button type="button" className="icon-btn" onClick={fs} aria-label="Plein écran (F)"><Icon n="full" s={18} /></button>
           </div>
         ) : (
           <div className={'ctl' + (ui || !play ? '' : ' off')}>
@@ -1214,7 +1258,7 @@ export function Player({ id, q }: { id: number; q: URLSearchParams }) {
             {role === 'admin' && (
               <a className="btn" href={`#/admin?t=titles&id=${id}`}><Icon n="captions" s={18} />Gérer les sous-titres</a>
             )}
-            {!trailer && (
+            {!trailer && !youtubeEmbedId && (
               <DownloadButton
                 item={it}
                 seasonNum={epNum ? seasonNum : undefined}

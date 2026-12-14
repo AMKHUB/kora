@@ -312,11 +312,15 @@ export async function fetchYoutubeImportPreview(rawUrl) {
     let durationMin = 15
     let author = ''
     let year = new Date().getFullYear()
+    let isCreativeCommons = false
 
     try {
       const htmlRes = await fetchWithTimeout(`https://www.youtube.com/watch?v=${encodeURIComponent(vid)}&hl=fr`, { headers: YT_HEADERS }, 8000)
       if (htmlRes.ok) {
         const html = await htmlRes.text()
+        if (/Creative Commons|r[ée]utilisation autoris[ée]e|reuse allowed|creativecommons\.org\/licenses\/by/i.test(html)) {
+          isCreativeCommons = true
+        }
         const pr = extractJsonVar(html, 'ytInitialPlayerResponse')
         const vd = pr?.videoDetails
         if (vd) {
@@ -360,6 +364,8 @@ export async function fetchYoutubeImportPreview(rawUrl) {
       synopsis_long: synopsisLong,
       poster_url: thumbs.posterUrl,
       backdrop_url: thumbs.backdropUrl,
+      isCreativeCommons,
+      licenseLabel: isCreativeCommons ? 'Creative Commons CC-BY' : 'YouTube Standard',
       episodes: []
     }
   }
@@ -445,6 +451,8 @@ export async function fetchYoutubeImportPreview(rawUrl) {
     const finalSynopsis = synopsisLong || collected[0].description || `Série créée par ${author || 'un créateur partenaire'} (${episodes.length} épisodes).`
     const year = parseYear(collected[0].published)
 
+    const isPlaylistCc = /\b(creative\s*commons|cc[- ]?by)\b/i.test(`${cleanSeriesTitle} ${finalSynopsis}`)
+
     return {
       source: 'youtube',
       kind: 'playlist',
@@ -460,6 +468,8 @@ export async function fetchYoutubeImportPreview(rawUrl) {
       synopsis_long: finalSynopsis.slice(0, 3800),
       poster_url: thumbs.posterUrl,
       backdrop_url: thumbs.backdropUrl,
+      isCreativeCommons: isPlaylistCc,
+      licenseLabel: isPlaylistCc ? 'Creative Commons CC-BY' : 'YouTube Standard',
       episodes
     }
   }

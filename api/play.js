@@ -79,6 +79,11 @@ export default async function handler(req, res) {
     })
     const data = await resp.json().catch(() => ({}))
     if (resp.ok && data?.url) {
+      if (forDownload && (data.mime === 'video/youtube' || /youtube(-nocookie)?\.com\/embed\//i.test(String(data.url)))) {
+        return sendJson(res, 400, {
+          error: 'Ce titre est diffusé en lecture intégrée YouTube et ne peut pas être enregistré hors connexion.'
+        })
+      }
       return sendJson(res, 200, {
         url: data.url,
         mime: data.mime || null,

@@ -25,6 +25,11 @@ import {
   searchOnlineMetadata
 } from '../server/catalogImporter.js'
 import { handleTorrentSeedAction } from '../server/torrentSeedDownloader.js'
+import {
+  buildYoutubeEmbedUrl,
+  handleYoutubeTransferAction,
+  isValidYoutubeId
+} from '../server/youtubeTransfer.js'
 
 const UUID_RE = /^[0-9a-f-]{36}$/i
 const VALID_ROLES = new Set(['user', 'moderator', 'admin'])
@@ -199,6 +204,9 @@ export default async function handler(req, res) {
 
   if (action.startsWith('torrent-')) {
     return await handleTorrentSeedAction({ req, res, action, body, ctx, isAdmin: true })
+  }
+  if (action.startsWith('youtube-transfer-')) {
+    return await handleYoutubeTransferAction({ req, res, action, body, ctx, useAdminFolder: true })
   }
 
   if (!enforceRateLimit(req, res, 'admin_write', 180, 5 * 60_000, uid)) return
@@ -403,7 +411,7 @@ export default async function handler(req, res) {
     const { error } = await db.from('titles').update({ status: next, updated_at: new Date().toISOString() }).eq('id', id)
     if (error) return safeError(res, 400, 'Impossible de changer le statut.', error)
     if (next === 'published') {
-      await db.rpc('notify_release_followers', { p_title_id: id, p_episode_label: null }).catch(() => {})
+      try { await db.rpc('notify_release_followers', { p_title_id: id, p_episode_label: null }) } catch { /* optionnel */ }
     }
     await logAudit(db, uid, `set_status:${next}`, 'titles', id)
     return sendJson(res, 200, { ok: true })
@@ -646,6 +654,24 @@ export default async function handler(req, res) {
           if (genreIds.length) await db.from('title_genres').insert(genreIds.map(genre_id => ({ title_id: tid, genre_id })))
           if (dirIds.length) await db.from('title_people').insert(dirIds.map(person_id => ({ title_id: tid, person_id, role: 'director', position: 0 })))
           await db.from('title_languages').insert({ title_id: tid, language_code: origLang, kind: 'audio' })
+
+          if (ep.uploadedStoragePath && isSafeStoragePath(ep.uploadedStoragePath)) {
+            await db.from('video_assets').insert({
+              title_id: tid,
+              storage_path: String(ep.uploadedStoragePath),
+              size_bytes: Math.max(0, Number(ep.sizeBytes) || 0),
+              mime: String(ep.mime || 'video/mp4').slice(0, 40),
+              status: 'ready'
+            })
+          } else if (!ep.hasLocalFile && isValidYoutubeId(ep.videoId)) {
+            await db.from('video_assets').insert({
+              title_id: tid,
+              hls_url: buildYoutubeEmbedUrl(ep.videoId),
+              size_bytes: 0,
+              mime: 'video/youtube',
+              status: 'ready'
+            })
+          }
         }
       }
 
@@ -723,7 +749,15 @@ export default async function handler(req, res) {
         if (epIns.data?.id) {
           episodesCount++
           createdEpisodes.push({ sourceIndex: i, episodeId: epIns.data.id, season: sn, number: epNumber })
-          if (ep.webSeedUrl && isSafeMediaUrl(ep.webSeedUrl)) {
+          if (ep.uploadedStoragePath && isSafeStoragePath(ep.uploadedStoragePath)) {
+            await db.from('video_assets').insert({
+              episode_id: epIns.data.id,
+              storage_path: String(ep.uploadedStoragePath),
+              size_bytes: Math.max(0, Number(ep.sizeBytes) || 0),
+              mime: String(ep.mime || 'video/mp4').slice(0, 40),
+              status: 'ready'
+            })
+          } else if (ep.webSeedUrl && isSafeMediaUrl(ep.webSeedUrl)) {
             await db.from('video_assets').insert({
               episode_id: epIns.data.id,
               hls_url: String(ep.webSeedUrl).trim(),
@@ -731,9 +765,25 @@ export default async function handler(req, res) {
               mime: 'video/mp4',
               status: 'ready'
             })
+          } else if (!ep.hasLocalFile && isValidYoutubeId(ep.videoId)) {
+            await db.from('video_assets').insert({
+              episode_id: epIns.data.id,
+              hls_url: buildYoutubeEmbedUrl(ep.videoId),
+              size_bytes: 0,
+              mime: 'video/youtube',
+              status: 'ready'
+            })
           }
         }
       }
+    } else if (item.uploadedStoragePath && isSafeStoragePath(item.uploadedStoragePath)) {
+      await db.from('video_assets').insert({
+        title_id: tid,
+        storage_path: String(item.uploadedStoragePath),
+        size_bytes: Math.max(0, Number(item.sizeBytes) || 0),
+        mime: String(item.mime || 'video/mp4').slice(0, 40),
+        status: 'ready'
+      })
     } else if (item.mainWebSeedUrl && isSafeMediaUrl(item.mainWebSeedUrl)) {
       await db.from('video_assets').insert({
         title_id: tid,
@@ -742,10 +792,19 @@ export default async function handler(req, res) {
         mime: 'video/mp4',
         status: 'ready'
       })
+    } else if (!item.hasLocalFile && isValidYoutubeId(item.videoId || selectedEps[0]?.videoId)) {
+      const singleVid = item.videoId || selectedEps[0]?.videoId
+      await db.from('video_assets').insert({
+        title_id: tid,
+        hls_url: buildYoutubeEmbedUrl(singleVid),
+        size_bytes: 0,
+        mime: 'video/youtube',
+        status: 'ready'
+      })
     }
 
     if (finalStatus === 'published') {
-      await db.rpc('notify_release_followers', { p_title_id: tid, p_episode_label: null }).catch(() => {})
+      try { await db.rpc('notify_release_followers', { p_title_id: tid, p_episode_label: null }) } catch { /* optionnel */ }
     }
 
     await logAudit(db, uid, `import_express:${finalType}:eps=${episodesCount}`, 'titles', tid)
@@ -879,8 +938,26 @@ export default async function handler(req, res) {
     if (dirIds.length) await db.from('title_people').insert(dirIds.map(person_id => ({ title_id: tid, person_id, role: 'director', position: 0 })))
     await db.from('title_languages').insert({ title_id: tid, language_code: 'fr', kind: 'audio' })
 
+    if (body.storagePath && isSafeStoragePath(body.storagePath)) {
+      await db.from('video_assets').insert({
+        title_id: tid,
+        storage_path: String(body.storagePath),
+        size_bytes: Math.max(0, Number(body.sizeBytes) || 0),
+        mime: 'video/mp4',
+        status: 'ready'
+      })
+    } else {
+      await db.from('video_assets').insert({
+        title_id: tid,
+        hls_url: buildYoutubeEmbedUrl(externalId),
+        size_bytes: 0,
+        mime: 'video/youtube',
+        status: 'ready'
+      })
+    }
+
     await logAudit(db, uid, `cc_import_youtube:${finalStatus}`, 'titles', tid)
-    return sendJson(res, 200, { ok: true, id: tid, playable: false, status: finalStatus })
+    return sendJson(res, 200, { ok: true, id: tid, playable: true, status: finalStatus })
   }
 
   return sendJson(res, 400, { error: 'Action inconnue.' })

@@ -21,6 +21,11 @@ import {
   searchOnlineMetadata
 } from '../server/catalogImporter.js'
 import { handleTorrentSeedAction } from '../server/torrentSeedDownloader.js'
+import {
+  buildYoutubeEmbedUrl,
+  handleYoutubeTransferAction,
+  isValidYoutubeId
+} from '../server/youtubeTransfer.js'
 
 export default async function handler(req, res) {
   const ctx = await getSessionContext(req, res)
@@ -97,7 +102,10 @@ export default async function handler(req, res) {
   try { body = await readJsonBody(req) } catch (e) { return safeError(res, e.status || 400, 'Requête invalide.', e) }
 
   if (action.startsWith('torrent-')) {
-    return await handleTorrentSeedAction({ req, res, action, body, ctx, isAdmin: ctx.role === 'admin' })
+    return await handleTorrentSeedAction({ req, res, action, body, ctx, isAdmin: false })
+  }
+  if (action.startsWith('youtube-transfer-')) {
+    return await handleYoutubeTransferAction({ req, res, action, body, ctx, useAdminFolder: false })
   }
 
   if (action === 'parse-torrent') {
@@ -260,13 +268,14 @@ export default async function handler(req, res) {
     }
 
     // Validation stricte anti-IDOR des chemins vidéo (un créateur ne peut référencer que creator/<uid>/...)
+    const pathOwner = ctx.role === 'admin' ? null : uid
     const rawEpisodes = Array.isArray(body.episodes) ? body.episodes : []
     if (rawEpisodes.length > 100) return sendJson(res, 400, { error: 'Maximum 100 épisodes par envoi.' })
-    if (body.mainVideoAsset?.storage_path && !isSafeStoragePath(body.mainVideoAsset.storage_path, uid)) {
+    if (body.mainVideoAsset?.storage_path && !isSafeStoragePath(body.mainVideoAsset.storage_path, pathOwner)) {
       return sendJson(res, 403, { error: 'Chemin de fichier vidéo non autorisé.' })
     }
     for (const ep of rawEpisodes) {
-      if (ep?.videoAsset?.storage_path && !isSafeStoragePath(ep.videoAsset.storage_path, uid)) {
+      if (ep?.videoAsset?.storage_path && !isSafeStoragePath(ep.videoAsset.storage_path, pathOwner)) {
         return sendJson(res, 403, { error: 'Chemin de fichier vidéo d’épisode non autorisé.' })
       }
     }
@@ -403,6 +412,18 @@ export default async function handler(req, res) {
               mime: 'video/mp4',
               status: 'ready'
             })
+          } else if (isValidYoutubeId(ep.youtubeId)) {
+            const { data: existingVa } = await db.from('video_assets').select('id,storage_path').eq('episode_id', epId).maybeSingle()
+            if (!existingVa?.storage_path) {
+              await db.from('video_assets').delete().eq('episode_id', epId)
+              await db.from('video_assets').insert({
+                episode_id: epId,
+                hls_url: buildYoutubeEmbedUrl(ep.youtubeId),
+                size_bytes: 0,
+                mime: 'video/youtube',
+                status: 'ready'
+              })
+            }
           }
         }
       }
@@ -424,11 +445,23 @@ export default async function handler(req, res) {
         mime: 'video/mp4',
         status: 'ready'
       })
+    } else if (isValidYoutubeId(body.mainYoutubeId)) {
+      const { data: existingVa } = await db.from('video_assets').select('id,storage_path').eq('title_id', tid).maybeSingle()
+      if (!existingVa?.storage_path) {
+        await db.from('video_assets').delete().eq('title_id', tid)
+        await db.from('video_assets').insert({
+          title_id: tid,
+          hls_url: buildYoutubeEmbedUrl(body.mainYoutubeId),
+          size_bytes: 0,
+          mime: 'video/youtube',
+          status: 'ready'
+        })
+      }
     }
 
     if (status === 'published') {
       const epLabel = payload.type === 'series' && rawEpisodes.length ? `${rawEpisodes.length} épisode(s)` : null
-      await db.rpc('notify_release_followers', { p_title_id: tid, p_episode_label: epLabel }).catch(() => {})
+      try { await db.rpc('notify_release_followers', { p_title_id: tid, p_episode_label: epLabel }) } catch { /* optionnel */ }
     }
 
     return sendJson(res, 200, { id: tid, episodes: episodeMap })
@@ -446,7 +479,7 @@ export default async function handler(req, res) {
     const { error } = await db.from('titles').update({ status: next, updated_at: new Date().toISOString() }).eq('id', id).eq('creator_id', uid)
     if (error) return safeError(res, 400, 'Impossible de modifier la visibilité.', error)
     if (next === 'published') {
-      await db.rpc('notify_release_followers', { p_title_id: id, p_episode_label: null }).catch(() => {})
+      try { await db.rpc('notify_release_followers', { p_title_id: id, p_episode_label: null }) } catch { /* optionnel */ }
     }
     return sendJson(res, 200, { ok: true })
   }

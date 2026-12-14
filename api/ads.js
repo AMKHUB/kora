@@ -196,13 +196,15 @@ export default async function handler(req, res) {
 
     const db = ctx.sb || createAnonClient()
     if (db) {
-      await db.rpc('record_ad_event', {
-        p_campaign_id: campaignId,
-        p_title_id: titleId,
-        p_event_type: eventType,
-        p_placement: placement,
-        p_country: country || null
-      }).catch(() => {})
+      try {
+        await db.rpc('record_ad_event', {
+          p_campaign_id: campaignId,
+          p_title_id: titleId,
+          p_event_type: eventType,
+          p_placement: placement,
+          p_country: country || null
+        })
+      } catch { /* optionnel */ }
     }
 
     if (Array.isArray(body.beacons) && body.beacons.length) {

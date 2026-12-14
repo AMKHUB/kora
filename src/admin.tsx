@@ -4,6 +4,7 @@ import { useApp } from './store'
 import { isVideoFile, matchFilesToEpisodes, probeVideoDurationMin } from './episodeMatcher'
 import { TorrentAndMetadataImporter } from './TorrentImporter'
 import { Icon, Select } from './ui'
+import { transferYoutubeVideoToKora, YoutubeRightsBasis } from './youtubeTransferClient'
 
 const num = (n: unknown) => Number(n || 0).toLocaleString('fr-FR')
 const STATUS: Record<string, string> = { draft: 'Brouillon', published: 'Publié', unpublished: 'Dépublié' }
@@ -1334,10 +1335,18 @@ type ImportedEpisodeDraft = {
   thumbnail_url: string
   selected: boolean
   file?: File
+  uploadedStoragePath?: string
+  sizeBytes?: number
+  dlState?: 'idle' | 'downloading' | 'done' | 'fallback'
+  dlPct?: number
+  dlQuality?: string
 }
 
 type ImportedPreview = {
   kind: 'video' | 'playlist' | 'channel'
+  videoId?: string
+  playlistId?: string
+  channelId?: string
   title: string
   type: string
   year: number
@@ -1349,6 +1358,8 @@ type ImportedPreview = {
   synopsis_long: string
   poster_url: string
   backdrop_url: string
+  isCreativeCommons?: boolean
+  licenseLabel?: string
   episodes: ImportedEpisodeDraft[]
 }
 
@@ -1362,7 +1373,12 @@ function CatalogImporter() {
   const [ytErr, setYtErr] = useState('')
   const [preview, setPreview] = useState<ImportedPreview | null>(null)
   const [importMode, setImportMode] = useState<'single_title' | 'separate_items'>('single_title')
-  const [initStatus, setInitStatus] = useState<'draft' | 'published'>('draft')
+  const [initStatus, setInitStatus] = useState<'draft' | 'published'>('published')
+  const [ytDeliveryMode, setYtDeliveryMode] = useState<'embed' | 'download_r2'>('embed')
+  const [ytRightsBasis, setYtRightsBasis] = useState<YoutubeRightsBasis>('own_channel')
+  const [ytRightsConfirmed, setYtRightsConfirmed] = useState(false)
+  const [singleUploadedAsset, setSingleUploadedAsset] = useState<{ storagePath: string; sizeBytes: number; qualityLabel: string } | null>(null)
+  const [ccDownloadR2, setCcDownloadR2] = useState(false)
   const [ageRating, setAgeRating] = useState('Tous')
   const [genres, setGenres] = useState<any[]>([])
   const [langs, setLangs] = useState<any[]>([])
@@ -1422,7 +1438,7 @@ function CatalogImporter() {
   const analyzeUrl = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!ytUrl.trim()) return
-    setYtBusy(true); setYtErr(''); setCommitResult(null); setSingleVideoFile(null); setBatchMatchMsg(''); setUploadProgressText('')
+    setYtBusy(true); setYtErr(''); setCommitResult(null); setSingleVideoFile(null); setSingleUploadedAsset(null); setBatchMatchMsg(''); setUploadProgressText('')
     const r = await apiPost<{ preview: any; error?: string }>('/api/admin?action=import-preview', { url: ytUrl.trim() })
     setYtBusy(false)
     if (!r.ok || !r.data.preview) {
@@ -1431,11 +1447,14 @@ function CatalogImporter() {
     }
     const p = r.data.preview
     const eps: ImportedEpisodeDraft[] = Array.isArray(p.episodes)
-      ? p.episodes.map((ep: any) => ({ ...ep, selected: true }))
+      ? p.episodes.map((ep: any) => ({ ...ep, selected: true, dlState: 'idle', dlPct: 0 }))
       : []
     setPreview({ ...p, episodes: eps })
     setImportMode(p.kind === 'channel' ? 'separate_items' : 'single_title')
-    setInitStatus('draft')
+    setInitStatus('published')
+    setYtDeliveryMode('embed')
+    setYtRightsBasis(p.isCreativeCommons ? 'cc_by' : 'own_channel')
+    setYtRightsConfirmed(Boolean(p.isCreativeCommons))
   }
 
   const handleAdminBatchFiles = (fileList: FileList | File[] | null | undefined) => {
@@ -1487,9 +1506,86 @@ function CatalogImporter() {
 
   const commitImport = async () => {
     if (!preview) return
+    if (ytDeliveryMode === 'download_r2' && !ytRightsConfirmed) {
+      setYtErr('Cochez la confirmation des droits (licence CC-BY ou votre propre chaîne) pour télécharger et héberger sur Kora.')
+      return
+    }
+
     setYtBusy(true); setYtErr(''); setCommitResult(null); setUploadProgressText('')
-    const selectedEpisodes = preview.episodes.filter(e => e.selected)
-    const modeToUse = preview.episodes.length ? importMode : 'single_title'
+
+    let activeSingleAsset = singleUploadedAsset
+    let workingEpisodes = preview.episodes
+    let hostedFromYoutubeCount = 0
+
+    // Si le mode Téléchargement & hébergement sur Kora est choisi, on télécharge depuis YouTube et on téléverse directement vers R2
+    if (ytDeliveryMode === 'download_r2') {
+      if (preview.episodes.length === 0 && preview.videoId && !singleVideoFile && !activeSingleAsset) {
+        setUploadProgressText(`Téléchargement & hébergement sur Kora de « ${preview.title} »…`)
+        const tr = await transferYoutubeVideoToKora(
+          '/api/admin',
+          {
+            videoId: preview.videoId,
+            title: preview.title,
+            rightsBasis: ytRightsBasis,
+            rightsConfirmed: true
+          },
+          (pct, _spd, q) => {
+            setUploadProgressText(`Téléchargement & envoi sur Kora (${q}) : ${pct}%…`)
+          }
+        )
+        if (tr.ok) {
+          activeSingleAsset = { storagePath: tr.storagePath, sizeBytes: tr.sizeBytes, qualityLabel: tr.qualityLabel }
+          setSingleUploadedAsset(activeSingleAsset)
+          hostedFromYoutubeCount++
+        } else {
+          toast(`${tr.error} Bascule automatique en lecture intégrée YouTube.`, 'info')
+        }
+      } else if (preview.episodes.length > 0) {
+        const nextEps = [...workingEpisodes]
+        const targets = nextEps.map((e, i) => ({ e, i })).filter(x => x.e.selected && !x.e.file && !x.e.uploadedStoragePath && x.e.videoId)
+        for (let tIdx = 0; tIdx < targets.length; tIdx++) {
+          const { e: ep, i: realIdx } = targets[tIdx]
+          nextEps[realIdx] = { ...nextEps[realIdx], dlState: 'downloading', dlPct: 4 }
+          setPreview(p => p ? { ...p, episodes: [...nextEps] } : p)
+          setUploadProgressText(`Téléchargement épisode ${tIdx + 1} / ${targets.length} (S${ep.season}·E${ep.number} — ${ep.title})…`)
+
+          const tr = await transferYoutubeVideoToKora(
+            '/api/admin',
+            {
+              videoId: ep.videoId,
+              title: `S${ep.season}E${ep.number}-${ep.title}`,
+              rightsBasis: ytRightsBasis,
+              rightsConfirmed: true
+            },
+            (pct, _spd, q) => {
+              nextEps[realIdx] = { ...nextEps[realIdx], dlState: 'downloading', dlPct: pct, dlQuality: q }
+              setPreview(p => p ? { ...p, episodes: [...nextEps] } : p)
+              setUploadProgressText(`Épisode ${tIdx + 1} / ${targets.length} (${q}) : ${pct}% transféré sur Kora…`)
+            }
+          )
+
+          if (tr.ok) {
+            nextEps[realIdx] = {
+              ...nextEps[realIdx],
+              uploadedStoragePath: tr.storagePath,
+              sizeBytes: tr.sizeBytes,
+              dlState: 'done',
+              dlPct: 100,
+              dlQuality: tr.qualityLabel
+            }
+            hostedFromYoutubeCount++
+          } else {
+            nextEps[realIdx] = { ...nextEps[realIdx], dlState: 'fallback', dlPct: 0 }
+          }
+          setPreview(p => p ? { ...p, episodes: [...nextEps] } : p)
+        }
+        workingEpisodes = nextEps
+      }
+    }
+
+    setUploadProgressText('Création de la fiche et enregistrement des épisodes sur Kora…')
+    const selectedEpisodes = workingEpisodes.filter(e => e.selected)
+    const modeToUse = workingEpisodes.length ? importMode : 'single_title'
     const r = await apiPost<{
       createdCount: number
       id?: number
@@ -1503,8 +1599,18 @@ function CatalogImporter() {
       original_language: preview.original_language,
       age_rating: ageRating,
       genres: selGenres,
-      item: preview,
-      selectedEpisodes: selectedEpisodes.map(({ file: _f, ...rest }) => rest)
+      item: {
+        ...preview,
+        hasLocalFile: Boolean(singleVideoFile),
+        uploadedStoragePath: activeSingleAsset?.storagePath || undefined,
+        sizeBytes: activeSingleAsset?.sizeBytes || 0,
+        mime: 'video/mp4'
+      },
+      selectedEpisodes: selectedEpisodes.map(({ file, ...rest }) => ({
+        ...rest,
+        hasLocalFile: Boolean(file),
+        mime: 'video/mp4'
+      }))
     })
 
     if (!r.ok) {
@@ -1580,11 +1686,12 @@ function CatalogImporter() {
     setUploadProgressText('')
     setYtBusy(false)
     const count = r.data.createdCount || 1
-    setCommitResult({ count, status: initStatus, uploadedVideos })
+    const totalHosted = uploadedVideos + hostedFromYoutubeCount
+    setCommitResult({ count, status: initStatus, uploadedVideos: totalHosted })
     toast(
-      uploadedVideos > 0
-        ? `${count} fiche${count > 1 ? 's' : ''} et ${uploadedVideos} vidéo${uploadedVideos > 1 ? 's' : ''} importée${uploadedVideos > 1 ? 's' : ''} !`
-        : `${count} fiche${count > 1 ? 's' : ''} importée${count > 1 ? 's' : ''} dans Kora !`,
+      totalHosted > 0
+        ? `${count} fiche${count > 1 ? 's' : ''} et ${totalHosted} vidéo${totalHosted > 1 ? 's' : ''} hébergée${totalHosted > 1 ? 's' : ''} sur Kora !`
+        : `${count} œuvre${count > 1 ? 's' : ''} importée${count > 1 ? 's' : ''} avec lecture intégrée immédiate !`,
       'ok'
     )
     reloadCatalog()
@@ -1593,6 +1700,22 @@ function CatalogImporter() {
   const importCcItem = async (item: any) => {
     const key = `${item.source}:${item.externalId}`
     setImportingIds(m => ({ ...m, [key]: true }))
+
+    let hostedPath: string | undefined
+    let hostedBytes = 0
+    if (item.source === 'youtube_cc' && ccDownloadR2 && item.externalId) {
+      const tr = await transferYoutubeVideoToKora('/api/admin', {
+        videoId: item.externalId,
+        title: item.title,
+        rightsBasis: 'cc_by',
+        rightsConfirmed: true
+      })
+      if (tr.ok) {
+        hostedPath = tr.storagePath
+        hostedBytes = tr.sizeBytes
+      }
+    }
+
     const r = await apiPost<{ ok: boolean; id: number; playable: boolean; status: string; error?: string }>('/api/admin?action=cc-import', {
       source: item.source,
       externalId: item.externalId,
@@ -1606,7 +1729,9 @@ function CatalogImporter() {
       licenseLabel: item.licenseLabel,
       country: ccCountry,
       type: ccType,
-      status: ccStatus
+      status: ccStatus,
+      storagePath: hostedPath,
+      sizeBytes: hostedBytes
     })
     setImportingIds(m => ({ ...m, [key]: false }))
     if (!r.ok) {
@@ -1661,9 +1786,9 @@ function CatalogImporter() {
       {subTab === 'youtube' && (
         <section className="panel form" style={{ maxWidth: 'none' }}>
           <div>
-            <h2>Import Express depuis YouTube</h2>
+            <h2>Import Express depuis YouTube (Vidéo ou Playlist)</h2>
             <p className="mu">
-              Collez le lien d’une vidéo, d’une playlist (web-série) ou d’une chaîne partenaire. Kora récupère automatiquement le titre, les résumés, la couverture HD et tous les épisodes numérotés — sans lecteur YouTube, prêts pour vos fichiers vidéo.
+              Collez le lien d’une vidéo, d’une playlist (série) ou d’une chaîne YouTube : Kora récupère le titre, l’affiche HD, le synopsis et tous les épisodes, avec <strong>lecture intégrée immédiate par défaut</strong> ou <strong>téléchargement & hébergement direct sur Kora</strong> (réservé aux vidéos CC-BY ou à votre propre chaîne).
             </p>
           </div>
 
@@ -1763,6 +1888,66 @@ function CatalogImporter() {
                 </div>
               )}
 
+              <div className="panel" style={{ margin: 0, padding: 14 }}>
+                <div className="row-between" style={{ flexWrap: 'wrap', gap: 10 }}>
+                  <div>
+                    <strong>Mode de diffusion vidéo sur Kora</strong>
+                    <p className="mu" style={{ fontSize: '0.84rem' }}>
+                      Choisissez la lecture intégrée immédiate ou le téléchargement direct vers le stockage vidéo Kora.
+                    </p>
+                  </div>
+                  {preview.isCreativeCommons && (
+                    <span className="pill-ok">Licence Creative Commons CC-BY détectée</span>
+                  )}
+                </div>
+
+                <div className="chips" role="radiogroup" aria-label="Mode de diffusion YouTube" style={{ marginTop: 10 }}>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={ytDeliveryMode === 'embed'}
+                    className={'chip' + (ytDeliveryMode === 'embed' ? ' on' : '')}
+                    onClick={() => setYtDeliveryMode('embed')}
+                  >
+                    Lecture intégrée dans Kora (par défaut · instantané)
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={ytDeliveryMode === 'download_r2'}
+                    className={'chip' + (ytDeliveryMode === 'download_r2' ? ' on' : '')}
+                    onClick={() => setYtDeliveryMode('download_r2')}
+                  >
+                    Télécharger & héberger sur Kora (CC-BY ou ma chaîne)
+                  </button>
+                </div>
+
+                {ytDeliveryMode === 'embed' ? (
+                  <p className="status-box" style={{ marginTop: 10 }}>
+                    La vidéo ou tous les épisodes de la playlist seront immédiatement lisibles dans le lecteur Kora dès l’import, sans téléchargement serveur.
+                  </p>
+                ) : (
+                  <div className="form" style={{ maxWidth: 'none', marginTop: 10 }}>
+                    <label>Cadre d’autorisation des droits
+                      <Select value={ytRightsBasis} onChange={e => setYtRightsBasis(e.target.value === 'cc_by' ? 'cc_by' : 'own_channel')}>
+                        <option value="own_channel">Ma propre chaîne YouTube / catalogue partenaire autorisé</option>
+                        <option value="cc_by">Vidéo ou playlist sous licence Creative Commons (CC-BY)</option>
+                      </Select>
+                    </label>
+                    <label className="chk" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={ytRightsConfirmed}
+                        onChange={e => setYtRightsConfirmed(e.target.checked)}
+                      />
+                      <span>
+                        Je certifie détenir les droits de diffusion de cette chaîne ou que l’œuvre est publiée sous licence Creative Commons (CC-BY) autorisant le réhébergement sur Kora.
+                      </span>
+                    </label>
+                  </div>
+                )}
+              </div>
+
               {preview.episodes.length === 0 ? (
                 <div
                   className={'batch-dropzone' + (batchDrag ? ' drag' : '')}
@@ -1854,7 +2039,13 @@ function CatalogImporter() {
                           onChange={e => setPreview(p => p ? { ...p, episodes: p.episodes.map((x, i) => i === idx ? { ...x, duration_min: Number(e.target.value) || 15 } : x) } : p)}
                           aria-label={`Durée épisode ${idx + 1} en minutes`}
                         />
-                        {ep.file ? (
+                        {ep.uploadedStoragePath ? (
+                          <span className="batch-match-pill">
+                            <span>✓ Hébergé Kora ({ep.dlQuality || 'MP4'})</span>
+                          </span>
+                        ) : ep.dlState === 'downloading' ? (
+                          <span className="pill-spec">Envoi {ep.dlPct || 0}%</span>
+                        ) : ep.file ? (
                           <span className="batch-match-pill">
                             <span>✓ {ep.file.name}</span>
                             <button
@@ -1868,7 +2059,7 @@ function CatalogImporter() {
                           </span>
                         ) : (
                           <label className="btn" style={{ minHeight: 36, padding: '6px 10px', fontSize: '0.8rem', cursor: 'pointer' }}>
-                            + Vidéo
+                            {ytDeliveryMode === 'embed' ? '✓ Lecture intégrée (+ MP4)' : '+ MP4 local'}
                             <input
                               type="file"
                               accept="video/mp4,video/webm,video/quicktime"
@@ -1893,7 +2084,11 @@ function CatalogImporter() {
               <div className="btns">
                 <button type="button" className="btn p" disabled={ytBusy} onClick={commitImport}>
                   <Icon n="check" s={17} />
-                  {ytBusy ? (uploadProgressText || 'Importation en cours…') : 'Importer sur Kora'}
+                  {ytBusy
+                    ? (uploadProgressText || 'Importation en cours…')
+                    : ytDeliveryMode === 'download_r2'
+                      ? 'Télécharger, héberger & publier sur Kora'
+                      : 'Importer & publier sur Kora'}
                 </button>
               </div>
             </div>
@@ -1941,6 +2136,13 @@ function CatalogImporter() {
               </Select>
             </label>
           </div>
+
+          {ccSource === 'youtube_cc' && (
+            <label className="chk" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <input type="checkbox" checked={ccDownloadR2} onChange={e => setCcDownloadR2(e.target.checked)} />
+              <span>Télécharger et héberger directement une copie MP4 sur Kora lors de l’import CC-BY (avec repli automatique en lecture intégrée)</span>
+            </label>
+          )}
 
           <div className="chips" role="group" aria-label="Thématiques catalogue libre">
             {([
